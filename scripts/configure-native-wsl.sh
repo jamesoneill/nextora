@@ -75,7 +75,7 @@ if $windows_mode; then
     command -v wslpath >/dev/null 2>&1 || { printf '%s\n' 'Run Windows mode in WSL with Windows interoperability enabled.' >&2; exit 1; }
     windows_binary=$(wslpath -w "$binary")
     [[ "$windows_binary" != \\\\* ]] || {
-        printf '%s\n' 'Use an executable built in a Windows-local folder, for example /mnt/c/code/nextora-cli, rather than the WSL UNC share.' >&2
+        printf '%s\n' 'Use an executable built in a Windows-local folder, for example /mnt/c/code/nextora, rather than the WSL UNC share.' >&2
         exit 1
     }
     if [[ -z "$settings_file" ]]; then settings_file="$(dirname -- "$binary")/native-service.json"; fi

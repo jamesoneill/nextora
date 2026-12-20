@@ -24,7 +24,7 @@ Use a local Windows drive, not `\\wsl.localhost\...`:
 ```powershell
 New-Item -ItemType Directory -Force C:\code | Out-Null
 Set-Location C:\code
-git clone https://github.com/jamesoneill/forge9070.git nextora
+git clone https://github.com/jamesoneill/nextora.git
 Set-Location .\nextora
 .\scripts\configure-native-windows.ps1 -Build
 ```

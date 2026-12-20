@@ -20,7 +20,7 @@ and [feature guides](docs/README.md). Olmicro and Inkling are CPU paths; MTP is 
 experimental CPU/hybrid CLI path. This local run had no Vulkan driver and makes
 no physical RX 9070 XT, Windows/WSL2, ROCm, pretrained quality or consumer-VRAM fit
 claim. Hosted Windows/Linux and software Vulkan results belong to the exact
-[PR revision's checks](https://github.com/jamesoneill/forge9070/pull/34/checks).
+[PR revision's checks](https://github.com/jamesoneill/nextora/pull/34/checks).
 
 ## On-demand model routing, 2 December 2026
 
@@ -186,7 +186,7 @@ includes fixture and executable hashes and records the unexecuted gates:
 These are Linux CPU results with synthetic, untrained models. Windows checks,
 Chromium interaction and software-Vulkan execution remain delegated to the
 expanded [CI workflow](.github/workflows/ci.yml); read their live result from
-[GitHub Actions](https://github.com/jamesoneill/forge9070/actions/workflows/ci.yml).
+[GitHub Actions](https://github.com/jamesoneill/nextora/actions/workflows/ci.yml).
 Configured gates are not a claim that they have already passed. The historical
 17 November reports below remain unchanged. Target-hardware and pretrained-model
 acceptance still need the checks described at the end of this file.

@@ -1,6 +1,6 @@
 {
   "date_utc": "2026-11-30",
-  "repository": "jamesoneill/forge9070",
+  "repository": "jamesoneill/nextora",
   "branch": "feat/minicpm5-and-performance-lab",
   "parent_commit": "036428741899c45fc8d5369adb0a6d9dcff16407",
   "environment": {

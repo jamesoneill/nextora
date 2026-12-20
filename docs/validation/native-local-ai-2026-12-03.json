@@ -185,7 +185,7 @@
   ],
   "github_ci": {
     "recorded_in_this_local_snapshot": false,
-    "url": "https://github.com/jamesoneill/forge9070/pull/34/checks",
+    "url": "https://github.com/jamesoneill/nextora/pull/34/checks",
     "note": "Use checks attached to the final remote commit; an earlier green compaction-only run does not establish combined-branch CI."
   },
   "production_source_sha256": {

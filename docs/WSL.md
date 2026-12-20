@@ -29,7 +29,7 @@ It does not disguise a Windows process as native WSL computation.
 ## 1. Build the native Linux application
 
 Extract or copy the project into the WSL filesystem, for example
-`~/code/nextora-cli`. Microsoft recommends keeping Linux build files in the Linux
+`~/code/nextora`. Microsoft recommends keeping Linux build files in the Linux
 filesystem for performance. Open the WSL shell in that directory:
 
 ```bash
@@ -154,7 +154,7 @@ practical. For example, use `D:\Models` (seen as `/mnt/d/Models` in WSL):
 
 ```bash
 bash scripts/serve-wsl-windows.sh \
-  --exe '/mnt/c/code/nextora-cli/target/release/nextora-cli.exe' \
+  --exe '/mnt/c/code/nextora/target/release/nextora-cli.exe' \
   --models-dir '/mnt/d/Models'
 ```
 
@@ -162,7 +162,7 @@ An initial model is optional:
 
 ```bash
 bash scripts/serve-wsl-windows.sh \
-  --exe '/mnt/c/code/nextora-cli/target/release/nextora-cli.exe' \
+  --exe '/mnt/c/code/nextora/target/release/nextora-cli.exe' \
   --models-dir '/mnt/d/Models' \
   --model '/mnt/d/Models/your-compatible-model.gguf' \
   -- --ctx 4096

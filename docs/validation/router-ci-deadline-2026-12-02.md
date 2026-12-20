@@ -1,6 +1,6 @@
 # Hosted router deadline-case correction — 2 December 2026
 
-[CI133](https://github.com/jamesoneill/forge9070/actions/runs/46783414976)
+[CI133](https://github.com/jamesoneill/nextora/actions/runs/46783414976)
 tested commit `e26935da19d206f211dd243ec7b90097e0c71144`.
 Source checks and the complete Windows job passed. Linux passed its unit,
 CLI, API, browser and existing Vulkan regressions, plus the corrected managed
@@ -54,7 +54,7 @@ before the longer existing GPU regressions. No gates or assertions are skipped.
 
 The earlier [local record](router-2026-12-02.md) and JSON reports retain their
 original tested source hashes and results. They are not relabelled as execution
-of this revised harness. Read [PR #32](https://github.com/jamesoneill/forge9070/pull/32)
+of this revised harness. Read [PR #32](https://github.com/jamesoneill/nextora/pull/32)
 for the revised harness's execution result and the complete checks on the current
 head. The production runtime remains the implementation first published in
 `434e7e0361ebb502eb5483a506280e6532133843`.
