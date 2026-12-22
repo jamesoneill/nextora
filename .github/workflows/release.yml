@@ -27,7 +27,7 @@ jobs:
   verify:
     name: Verify owner merge and successful main CI
     if: >-
-      github.repository == 'jamesoneill/forge9070' &&
+      github.repository == 'jamesoneill/nextora' &&
       github.actor == 'jamesoneill' &&
       github.triggering_actor == 'jamesoneill' &&
       (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')

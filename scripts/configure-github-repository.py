@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 
 OWNER = "jamesoneill"
 OWNER_ID = 3801829
-REPOSITORY = f"{OWNER}/nextora-cli"
+REPOSITORY = f"{OWNER}/nextora"
 API_BASE = f"repos/{REPOSITORY}"
 CHECK_NAME = "required"
 ROOT = Path(__file__).resolve().parents[1]

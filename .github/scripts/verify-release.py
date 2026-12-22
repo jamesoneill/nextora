@@ -16,7 +16,7 @@ import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-REPOSITORY = "jamesoneill/forge9070"
+REPOSITORY = "jamesoneill/nextora"
 OWNER_ID = 3801829
 
 
