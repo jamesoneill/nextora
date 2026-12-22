@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jamesoneill/forge9070/actions/workflows/ci.yml"><img src="https://github.com/jamesoneill/forge9070/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build and test status"></a>
+  <a href="https://github.com/jamesoneill/nextora/actions/workflows/ci.yml"><img src="https://github.com/jamesoneill/nextora/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build and test status"></a>
   <a href="crates/nextora-engine/LICENSE-MIT"><img src="https://img.shields.io/badge/native_engine-MIT-23967f?style=flat-square" alt="Native engine licence: MIT"></a>
   <a href="VALIDATION.md"><img src="https://img.shields.io/badge/status-experimental-f46a3c?style=flat-square" alt="Experimental; read validation status"></a>
   <a href="docs/NATIVE-ENGINE.md"><img src="https://img.shields.io/badge/backend-Vulkan-59677b?style=flat-square" alt="Vulkan backend"></a>
@@ -48,7 +48,9 @@ see [hardware support](docs/HARDWARE-SUPPORT.md) and
 
 The public-facing [Nextora landing page](site/index.html) links to the repository, documentation, releases and validation status. Until GitHub Pages is deployed, the page can be opened locally.
 
-**Compatibility:** The repository remains at `jamesoneill/forge9070` so existing clone links continue working. The public executable is `nextora` and its Rust package is `nextora-engine`. The auxiliary `nextora-cli` command forwards to the same native runtime. Legacy Strata commands and provider profiles require migration. See [the rename guide](docs/RENAME.md).
+GitHub redirects the previous repository URL to `jamesoneill/nextora`. [Update an existing clone](docs/RENAME.md#update-an-existing-clone) to use the new URL directly.
+
+**Compatibility:** The public executable is `nextora` and its Rust package is `nextora-engine`. The auxiliary `nextora-cli` command forwards to the same native runtime. Legacy Strata commands and provider profiles require migration. See [the rename guide](docs/RENAME.md).
 
 ## Watch the architecture walkthrough
 
@@ -107,7 +109,7 @@ Nextora pins its Rust toolchain in `rust-toolchain.toml`.
 ```powershell
 New-Item -ItemType Directory -Force C:\code | Out-Null
 Set-Location C:\code
-git clone https://github.com/jamesoneill/forge9070.git nextora
+git clone https://github.com/jamesoneill/nextora.git
 Set-Location .\nextora
 .\scripts\configure-native-windows.ps1 -Build
 ```
@@ -376,7 +378,7 @@ records the actual relationship to the reference project.
 ## Contributing and releases
 
 Small, well-evidenced contributions are welcome. Begin with
-[CONTRIBUTING.md](CONTRIBUTING.md), use an [issue template](https://github.com/jamesoneill/forge9070/issues/new/choose),
+[CONTRIBUTING.md](CONTRIBUTING.md), use an [issue template](https://github.com/jamesoneill/nextora/issues/new/choose),
 and include relevant checks with a pull request.
 
 CI builds and tests the native engine on Linux and Windows, with a stable

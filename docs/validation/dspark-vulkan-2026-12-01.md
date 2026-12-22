@@ -120,6 +120,6 @@ explicitly permits software Vulkan. On PowerShell, set
 
 CI retains the source/shader, hosted Linux/Windows, release, API/UI and software
 Vulkan gates, and adds the learned GPU and CLI checks. The previous branch head
-passed [CI run130](https://github.com/jamesoneill/forge9070/actions/runs/46434561582)
+passed [CI run130](https://github.com/jamesoneill/nextora/actions/runs/46434561582)
 on both hosted operating systems. The current revision's result must be read
 from its own PR checks; an earlier green run is not evidence for a newer commit.

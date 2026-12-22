@@ -9,7 +9,7 @@ Check [VALIDATION.md](VALIDATION.md) for the limits of completed testing.
 Use **Security → Report a vulnerability** on the repository when GitHub private
 vulnerability reporting is enabled:
 
-[Open a private security report](https://github.com/jamesoneill/forge9070/security/advisories/new).
+[Open a private security report](https://github.com/jamesoneill/nextora/security/advisories/new).
 
 Include the affected commit/version, a minimal reproduction, expected impact,
 relevant platform details and a suggested fix if available. Use synthetic data;
