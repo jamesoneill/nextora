@@ -381,6 +381,10 @@ impl Gguf {
         Ok(stats)
     }
 
+    pub(crate) fn prefetch_outcomes(&self) -> Result<(u64, u64)> {
+        self.cache.prefetch_outcomes()
+    }
+
     /// Retune expert RAM without replacing the model or invalidating active leases.
     pub fn resize_expert_cache(&self, bytes: usize) -> Result<()> {
         self.cache.resize(bytes)
@@ -535,7 +539,7 @@ impl Gguf {
             let matrix = self.tensor(name)?.expert(expert)?;
             ranges.push((matrix.cache_key(), matrix.bytes().len()));
         }
-        self.cache.warm_batch(&ranges, |key, length| {
+        self.cache.fill_batch(&ranges, true, |key, length| {
             self.sources
                 .get(key.shard as usize)
                 .context("prefetch source shard missing")?
@@ -1664,6 +1668,13 @@ mod tests {
         assert_eq!(model.prefetch_expert_triplet(0, 0).unwrap(), Some((0, 0)));
         assert_eq!(model.expert_cache_stats().unwrap().evictions, 0);
         assert!(model.set_expert_cache_capacity(128).is_err());
+        assert_eq!(model.prefetch_outcomes().unwrap(), (0, 0));
+        model.resize_expert_cache(0).unwrap();
+        model.resize_expert_cache(48).unwrap();
+        assert_eq!(model.prefetch_expert_triplet(0, 1).unwrap(), Some((3, 48)));
+        assert!(model.expert_cached("blk.0.ffn_gate_exps.weight", 1).unwrap().is_owned());
+        model.resize_expert_cache(0).unwrap();
+        assert_eq!(model.prefetch_outcomes().unwrap(), (16, 32));
         let disabled = Gguf::open(&file.0).unwrap();
         assert_eq!(disabled.warm_expert_cache().unwrap().experts_considered, 0);
     }
