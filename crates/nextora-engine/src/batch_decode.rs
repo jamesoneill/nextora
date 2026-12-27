@@ -143,3 +143,27 @@ impl Model {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::Gguf;
+
+    #[test]
+    fn split_projection_matches_independent_matrix_products() -> Result<()> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-qwen3.gguf");
+        let source = Gguf::open(path)?;
+        let tensor = source.tensor("token_embd.weight")?;
+        let a = vec![0.25; tensor.width()];
+        let b: Vec<_> = (0..tensor.width()).map(|i| (i % 7) as f32 - 3.0).collect();
+        let mut x = vec![f32::NAN; tensor.rows()];
+        let mut y = x.clone();
+        // Force recursive row splits even for the narrow CPU fixture.
+        assert!(tensor.rows() > 3);
+        project_rows(&tensor, 0, tensor.rows(), 3, &mut [(&a, &mut x), (&b, &mut y)])?;
+        assert_eq!(x, tensor.matvec(&a)?);
+        assert_eq!(y, tensor.matvec(&b)?);
+        Ok(())
+    }
+}

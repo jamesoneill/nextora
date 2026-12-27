@@ -52,10 +52,19 @@ struct Job {
 
 #[derive(Default)]
 pub(super) struct Scheduler {
-    channel: Mutex<Option<SyncSender<Job>>>,
+    channel: Mutex<Option<Arc<SyncSender<Job>>>>,
 }
 
 impl Scheduler {
+    // Other requests may already have replaced the disconnected worker.
+    // Clear only the sender that actually failed.
+    fn retire(&self, failed: &Arc<SyncSender<Job>>) {
+        let mut current = self.channel.lock().unwrap();
+        if current.as_ref().is_some_and(|tx| Arc::ptr_eq(tx, failed)) {
+            *current = None;
+        }
+    }
+
     pub(super) fn execute(
         &self, owner: &Arc<ServedModel>, pool: &Arc<rayon::ThreadPool>,
         state: &mut Option<RuntimeSequence>, output: &mut Step,
@@ -69,7 +78,7 @@ impl Scheduler {
                 let workers = pool.clone();
                 std::thread::Builder::new().name("nextora-decode".into())
                     .spawn(move || run(weak, workers, rx))?;
-                *current = Some(tx);
+                *current = Some(Arc::new(tx));
             }
             current.as_ref().unwrap().clone()
         };
@@ -81,9 +90,12 @@ impl Scheduler {
         // A closed channel drops the row and leaves an empty lease. Drop must
         // never return a partially computed sequence to the idle pool.
         if tx.send(Job { row, op, contested, reply }).is_err() {
+            self.retire(&tx);
             bail!("decode scheduler stopped");
         }
-        let (row, result, width, retried) = receiver.recv().context("decode worker stopped")?;
+        let (row, result, width, retried) = receiver.recv()
+            .inspect_err(|_| self.retire(&tx))
+            .context("decode worker stopped")?;
         let Row { state: next, output: step } = *row;
         *state = Some(next);
         *output = step;
@@ -168,6 +180,18 @@ fn run(owner: Weak<ServedModel>, pool: Arc<rayon::ThreadPool>, rx: Receiver<Job>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_disconnect_cannot_retire_a_replacement_worker() {
+        let scheduler = Scheduler::default();
+        let old = Arc::new(mpsc::sync_channel(1).0);
+        let new = Arc::new(mpsc::sync_channel(1).0);
+        *scheduler.channel.lock().unwrap() = Some(new.clone());
+        scheduler.retire(&old);
+        assert!(Arc::ptr_eq(scheduler.channel.lock().unwrap().as_ref().unwrap(), &new));
+        scheduler.retire(&new);
+        assert!(scheduler.channel.lock().unwrap().is_none());
+    }
 
     #[test]
     fn decode_groups_turn_over_and_prompts_progress_in_order() {
