@@ -52,6 +52,7 @@ jobs:
           python scripts/benchmark-qwen4.py --help
           python scripts/test-benchmark-qwen4.py
           python scripts/test-benchmark-conversations.py
+          python scripts/test-benchmark-mixed.py
           python scripts/test-benchmark-host-kv.py
           python scripts/validate-native-replay.py --help
           python scripts/validate-native-ui.py --help
@@ -186,7 +187,9 @@ jobs:
       - name: Validate bounded replay, embeddings and verified prompt lookup
         run: python scripts/validate-native-replay.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-replay.json
       - name: Check occupied context and cache formats on the CPU
-        run: python scripts/benchmark-host-kv.py --binary target/release/${{ matrix.executable }} --model tests/fixtures/tiny-qwen3moe.gguf --contexts 16 --decode-steps 4 --reps 1 --warmup 1 --output artifacts/ci-host-kv.json
+        run: python scripts/benchmark-host-kv.py --binary target/release/${{ matrix.executable }} --model tests/fixtures/tiny-qwen3moe.gguf --contexts 67 --decode-steps 4 --reps 1 --warmup 1 --include-paged --output artifacts/ci-host-kv.json
+      - name: Check scheduled chat, cancellation and cold replay
+        run: python scripts/benchmark-mixed.py smoke --binary target/release/${{ matrix.executable }} --output artifacts/ci-mixed.json
       - name: Validate Anthropic Messages subset against synthetic native inference
         run: python scripts/validate-anthropic-api.py --binary target/release/${{ matrix.executable }} --output artifacts/ci-anthropic.json
       - name: Check on-demand model routing and eviction
