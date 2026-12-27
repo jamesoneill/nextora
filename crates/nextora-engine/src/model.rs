@@ -24,6 +24,9 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[path = "batch_decode.rs"]
+mod batch_decode;
+
 #[cfg(test)]
 #[path = "target_tap_tests.rs"]
 pub(crate) mod target_tap_tests;
@@ -1203,6 +1206,50 @@ impl Model {
     }
     fn forward_token_with_taps(&self, sequence: &mut Sequence, token: u32, admit_experts: bool,
         tap_layers: &[usize], taps: &mut Vec<f32>) -> Result<()> {
+        self.begin_token(sequence, token)?;
+        let c = &self.config;
+        let s = &mut sequence.scratch;
+        for (index, (layer, kv)) in self.layers.iter().zip(sequence.layers.iter_mut()).enumerate() {
+            math::rms_norm(
+                &s.residual,
+                &layer.attention_norm,
+                c.rms_epsilon,
+                &mut s.normalized,
+            )?;
+            self.executor.matvec(
+                &self.source.tensor(&layer.query)?,
+                &s.normalized,
+                &mut s.query,
+            )?;
+            self.executor
+                .matvec(&self.source.tensor(&layer.key)?, &s.normalized, &mut s.key)?;
+            self.executor.matvec(
+                &self.source.tensor(&layer.value)?,
+                &s.normalized,
+                &mut s.value,
+            )?;
+            self.attend(layer, kv, s, sequence.position)?;
+            self.executor.matvec(
+                &self.source.tensor(&layer.attention_output)?,
+                &s.attention,
+                &mut s.projected,
+            )?;
+            math::residual_add(&mut s.residual, &s.projected)?;
+            math::rms_norm(
+                &s.residual,
+                &layer.feed_forward_norm,
+                c.rms_epsilon,
+                &mut s.normalized,
+            )?;
+            self.feed_forward(layer, s, admit_experts)?;
+            math::residual_add(&mut s.residual, &s.projected)?;
+            if !tap_layers.is_empty() && tap_layers.binary_search(&index).is_ok() { taps.extend_from_slice(&s.residual); }
+        }
+        sequence.position += 1;
+        Ok(())
+    }
+
+    fn begin_token(&self, sequence: &mut Sequence, token: u32) -> Result<()> {
         let c = &self.config;
         // Reserve only the next initialized row; an oversized requested context
         // does not eagerly allocate every possible request's entire KV capacity.
@@ -1226,137 +1273,113 @@ impl Model {
             &mut s.rope_cos,
             &mut s.rope_sin,
         )?;
-        for (index, (layer, kv)) in self.layers.iter().zip(sequence.layers.iter_mut()).enumerate() {
-            math::rms_norm(
-                &s.residual,
-                &layer.attention_norm,
-                c.rms_epsilon,
-                &mut s.normalized,
-            )?;
-            self.executor.matvec(
-                &self.source.tensor(&layer.query)?,
-                &s.normalized,
-                &mut s.query,
-            )?;
-            self.executor
-                .matvec(&self.source.tensor(&layer.key)?, &s.normalized, &mut s.key)?;
-            self.executor.matvec(
-                &self.source.tensor(&layer.value)?,
-                &s.normalized,
-                &mut s.value,
-            )?;
-            if layer.attention_gate.is_none() {
-                math::rms_norm_heads(&mut s.query, &layer.query_norm, c.rms_epsilon)?;
-                math::rms_norm_heads(&mut s.key, &layer.key_norm, c.rms_epsilon)?;
-            }
-            math::rope_heads(&mut s.query, c.head_dim, &s.rope_cos, &s.rope_sin)?;
-            math::rope_heads(&mut s.key, c.head_dim, &s.rope_cos, &s.rope_sin)?;
-            if let Some(cache) = &mut kv.packed {
-                cache.append(&s.key, &s.value)?;
-                cache.attention(
-                    &s.query, sequence.position + 1, c.head_count, c.head_count_kv,
-                    c.head_dim, &mut s.attention_scores, &mut s.attention,
-                )?;
-            } else {
-                kv.keys.extend_from_slice(&s.key);
-                kv.values.extend_from_slice(&s.value);
-                math::grouped_attention(
-                    &s.query, &kv.keys, &kv.values, sequence.position + 1,
-                    c.head_count, c.head_count_kv, c.head_dim,
-                    &mut s.attention_scores, &mut s.attention,
-                )?;
-            }
-            if let Some(gate) = &layer.attention_gate {
-                self.executor.matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.attention_gate)?;
-                for (value, logit) in s.attention.iter_mut().zip(&s.attention_gate) {
-                    *value *= crate::minicpm5::sigmoid(*logit);
-                }
-                math::finite(&s.attention, "gated attention")?;
-            }
-            self.executor.matvec(
-                &self.source.tensor(&layer.attention_output)?,
-                &s.attention,
-                &mut s.projected,
-            )?;
-            math::residual_add(&mut s.residual, &s.projected)?;
-            math::rms_norm(
-                &s.residual,
-                &layer.feed_forward_norm,
-                c.rms_epsilon,
-                &mut s.normalized,
-            )?;
-            match &layer.feed_forward {
-                FeedForward::Dense { gate, up, down } => {
-                    s.gate.resize(c.feed_forward_length, 0.0);
-                    s.up.resize(c.feed_forward_length, 0.0);
-                    self.executor
-                        .matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.gate)?;
-                    self.executor
-                        .matvec(&self.source.tensor(up)?, &s.normalized, &mut s.up)?;
-                    math::swiglu(&mut s.gate, &s.up)?;
-                    self.executor
-                        .matvec(&self.source.tensor(down)?, &s.gate, &mut s.projected)?;
-                }
-                FeedForward::Moe {
-                    router,
-                    gate,
-                    up,
-                    down,
-                    selection_bias,
-                    shared,
-                } => {
-                    s.gate.resize(c.expert_feed_forward_length, 0.0);
-                    s.up.resize(c.expert_feed_forward_length, 0.0);
-                    self.executor.matvec(
-                        &self.source.tensor(router)?,
-                        &s.normalized,
-                        &mut s.router,
-                    )?;
-                    if let Some(bias) = selection_bias {
-                        crate::minicpm5::route(&s.router, bias, c.experts_per_token,
-                            c.normalize_expert_weights, c.expert_weights_scale,
-                            &mut s.selected, &mut s.router_probabilities)?;
-                    } else {
-                        math::route_experts(&s.router, c.experts_per_token,
-                            c.normalize_expert_weights, c.expert_weights_scale,
-                            &mut s.selected, &mut s.router_probabilities)?;
-                    }
-
-                    // Retain every host lease through the batched upload/submission.
-                    let mut leases = Vec::with_capacity(s.selected.len());
-                    for &(expert, weight) in &s.selected {
-                        let lease = |name: &str| {
-                            if admit_experts { self.source.expert_cached(name, expert) }
-                            else { self.source.expert_cached_for_prefill(name, expert) }
-                        };
-                        leases.push((lease(gate)?, lease(up)?, lease(down)?, weight));
-                    }
-                    let experts: Vec<_> = leases.iter().map(|(gate, up, down, weight)| RoutedExpert {
-                        gate: gate.tensor(), up: up.tensor(), down: down.tensor(), weight: *weight,
-                    }).collect();
-                    self.executor.routed_moe(&experts, &s.normalized, &mut MoeScratch {
-                        gate: &mut s.gate,
-                        up: &mut s.up,
-                        expert_output: &mut s.expert_output,
-                        output: &mut s.projected,
-                    }, admit_experts)?;
-                    if let Some(shared) = shared {
-                        s.gate.resize(shared.width, 0.0);
-                        s.up.resize(shared.width, 0.0);
-                        self.executor.matvec(&self.source.tensor(&shared.gate)?, &s.normalized, &mut s.gate)?;
-                        self.executor.matvec(&self.source.tensor(&shared.up)?, &s.normalized, &mut s.up)?;
-                        math::swiglu(&mut s.gate, &s.up)?;
-                        self.executor.matvec(&self.source.tensor(&shared.down)?, &s.gate, &mut s.expert_output)?;
-                        math::residual_add(&mut s.projected, &s.expert_output)?;
-                    }
-                }
-            }
-            math::residual_add(&mut s.residual, &s.projected)?;
-            if !tap_layers.is_empty() && tap_layers.binary_search(&index).is_ok() { taps.extend_from_slice(&s.residual); }
-        }
-        sequence.position += 1;
         Ok(())
     }
+
+    fn attend(&self, layer: &Layer, kv: &mut Kv, s: &mut Scratch, position: usize) -> Result<()> {
+        let c = &self.config;
+        if layer.attention_gate.is_none() {
+            math::rms_norm_heads(&mut s.query, &layer.query_norm, c.rms_epsilon)?;
+            math::rms_norm_heads(&mut s.key, &layer.key_norm, c.rms_epsilon)?;
+        }
+        math::rope_heads(&mut s.query, c.head_dim, &s.rope_cos, &s.rope_sin)?;
+        math::rope_heads(&mut s.key, c.head_dim, &s.rope_cos, &s.rope_sin)?;
+        if let Some(cache) = &mut kv.packed {
+            cache.append(&s.key, &s.value)?;
+            cache.attention(
+                &s.query, position + 1, c.head_count, c.head_count_kv,
+                c.head_dim, &mut s.attention_scores, &mut s.attention,
+            )?;
+        } else {
+            kv.keys.extend_from_slice(&s.key);
+            kv.values.extend_from_slice(&s.value);
+            math::grouped_attention(
+                &s.query, &kv.keys, &kv.values, position + 1,
+                c.head_count, c.head_count_kv, c.head_dim,
+                &mut s.attention_scores, &mut s.attention,
+            )?;
+        }
+        if let Some(gate) = &layer.attention_gate {
+            self.executor.matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.attention_gate)?;
+            for (value, logit) in s.attention.iter_mut().zip(&s.attention_gate) {
+                *value *= crate::minicpm5::sigmoid(*logit);
+            }
+            math::finite(&s.attention, "gated attention")?;
+        }
+        Ok(())
+    }
+
+    fn feed_forward(&self, layer: &Layer, s: &mut Scratch, admit_experts: bool) -> Result<()> {
+        let c = &self.config;
+        match &layer.feed_forward {
+            FeedForward::Dense { gate, up, down } => {
+                s.gate.resize(c.feed_forward_length, 0.0);
+                s.up.resize(c.feed_forward_length, 0.0);
+                self.executor
+                    .matvec(&self.source.tensor(gate)?, &s.normalized, &mut s.gate)?;
+                self.executor
+                    .matvec(&self.source.tensor(up)?, &s.normalized, &mut s.up)?;
+                math::swiglu(&mut s.gate, &s.up)?;
+                self.executor
+                    .matvec(&self.source.tensor(down)?, &s.gate, &mut s.projected)?;
+            }
+            FeedForward::Moe {
+                router,
+                gate,
+                up,
+                down,
+                selection_bias,
+                shared,
+            } => {
+                s.gate.resize(c.expert_feed_forward_length, 0.0);
+                s.up.resize(c.expert_feed_forward_length, 0.0);
+                self.executor.matvec(
+                    &self.source.tensor(router)?,
+                    &s.normalized,
+                    &mut s.router,
+                )?;
+                if let Some(bias) = selection_bias {
+                    crate::minicpm5::route(&s.router, bias, c.experts_per_token,
+                        c.normalize_expert_weights, c.expert_weights_scale,
+                        &mut s.selected, &mut s.router_probabilities)?;
+                } else {
+                    math::route_experts(&s.router, c.experts_per_token,
+                        c.normalize_expert_weights, c.expert_weights_scale,
+                        &mut s.selected, &mut s.router_probabilities)?;
+                }
+
+                // Retain every host lease through the batched upload/submission.
+                let mut leases = Vec::with_capacity(s.selected.len());
+                for &(expert, weight) in &s.selected {
+                    let lease = |name: &str| {
+                        if admit_experts { self.source.expert_cached(name, expert) }
+                        else { self.source.expert_cached_for_prefill(name, expert) }
+                    };
+                    leases.push((lease(gate)?, lease(up)?, lease(down)?, weight));
+                }
+                let experts: Vec<_> = leases.iter().map(|(gate, up, down, weight)| RoutedExpert {
+                    gate: gate.tensor(), up: up.tensor(), down: down.tensor(), weight: *weight,
+                }).collect();
+                self.executor.routed_moe(&experts, &s.normalized, &mut MoeScratch {
+                    gate: &mut s.gate,
+                    up: &mut s.up,
+                    expert_output: &mut s.expert_output,
+                    output: &mut s.projected,
+                }, admit_experts)?;
+                if let Some(shared) = shared {
+                    s.gate.resize(shared.width, 0.0);
+                    s.up.resize(shared.width, 0.0);
+                    self.executor.matvec(&self.source.tensor(&shared.gate)?, &s.normalized, &mut s.gate)?;
+                    self.executor.matvec(&self.source.tensor(&shared.up)?, &s.normalized, &mut s.up)?;
+                    math::swiglu(&mut s.gate, &s.up)?;
+                    self.executor.matvec(&self.source.tensor(&shared.down)?, &s.gate, &mut s.expert_output)?;
+                    math::residual_add(&mut s.projected, &s.expert_output)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]
@@ -1633,6 +1656,48 @@ mod tests {
     }
 
     #[test]
+    fn changing_decode_batches_match_independent_requests_at_different_positions() {
+        use crate::host_kv::Format;
+        for moe in [false, true] {
+            let m = loaded(moe, 128);
+            let mut lanes: Vec<_> = [Format::F32, Format::PagedF32, Format::PagedQ4, Format::Q8]
+                .into_iter().enumerate().map(|(i, fmt)| {
+                    let mut seq = m.sequence_with_format(fmt);
+                    let mut reference = m.sequence_with_format(fmt);
+                    let prefix = vec![3 + i as u32; if i == 1 { 63 } else { i + 1 }];
+                    m.prefill(&mut seq, &prefix).unwrap();
+                    m.prefill(&mut reference, &prefix).unwrap();
+                    (seq, reference, Step::default())
+                }).collect();
+            for width in [2, 4, 3, 2] {
+                let mut rows: Vec<_> = lanes[..width].iter_mut().enumerate()
+                    .map(|(i, (seq, _, out))| (seq, (7 * width + i) as u32, out)).collect();
+                m.decode_batch(&mut rows).unwrap();
+                for (i, (seq, reference, out)) in lanes[..width].iter_mut().enumerate() {
+                    let expected = m.step(reference, (7 * width + i) as u32).unwrap();
+                    assert_eq!(out.logits, expected.logits);
+                    assert_eq!(out.hidden, expected.hidden);
+                    assert_eq!(seq.position(), reference.position());
+                }
+                lanes.rotate_left(1);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_preflight_rejects_foreign_or_invalid_rows_before_execution() {
+        let m = loaded(false, 8);
+        let mut a = m.new_sequence();
+        let mut b = loaded(false, 8).new_sequence();
+        let (mut x, mut y) = (Step::default(), Step::default());
+        assert!(m.decode_batch(&mut [(&mut a, 2, &mut x), (&mut b, 3, &mut y)]).is_err());
+        b = m.new_sequence();
+        assert!(m.decode_batch(&mut [(&mut a, 2, &mut x), (&mut b, u32::MAX, &mut y)]).is_err());
+        assert_eq!((a.position(), b.position()), (0, 0));
+        assert!(x.logits.is_empty() && y.logits.is_empty());
+    }
+
+    #[test]
     fn invalid_token_context_and_wrong_owner_do_not_change_state() {
         let m = loaded(false, 3);
         let other = loaded(false, 3);
@@ -1769,6 +1834,12 @@ mod tests {
         // The decoder is sound; only the final vocabulary projection is corrupt.
         m.forward_token(&mut state, 7, true).unwrap();
         let prefix = state.kv(0).unwrap().0.to_vec();
+        let mut other = m.sequence_with_format(crate::host_kv::Format::PagedF32);
+        let (mut x, mut y) = (Step::default(), Step::default());
+        assert!(m.decode_batch(&mut [(&mut state, 8, &mut x), (&mut other, 9, &mut y)]).is_err());
+        assert_eq!((state.position(), other.position()), (1, 0));
+        assert_eq!(state.kv(0).unwrap().0, prefix);
+        m.forward_token(&mut other, 10, true).unwrap();
         assert!(m.step(&mut state, 8).is_err());
         assert_eq!(state.position(), 1);
         assert_eq!(state.kv(0).unwrap().0, prefix);

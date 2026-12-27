@@ -9,6 +9,7 @@ mod insight;
 mod progress;
 mod recurrent;
 mod lookup;
+mod batching;
 mod router;
 mod tuning;
 use crate::runtime::LoadStep;
@@ -76,6 +77,9 @@ pub struct ServeArgs {
     /// Prefill tokens per model call; tune using measured prefill and first-token latency.
     #[arg(long, default_value_t = 32)]
     pub prefill_chunk_tokens: usize,
+    /// Schedule prompt chunks and batch decode for ordinary Qwen3 CPU models.
+    #[arg(long, conflicts_with = "prompt_lookup")]
+    continuous_batching: bool,
     #[arg(long, default_value_t = 120)]
     pub queue_timeout_secs: u64,
     #[arg(long, default_value_t = 128)]
@@ -239,6 +243,7 @@ struct ServedModel {
     idle: Mutex<Vec<CachedSequence>>,
     max_sequences: usize,
     pressure_evictions: AtomicU64,
+    scheduler: batching::Scheduler,
 }
 impl ServedModel {
     fn load(
@@ -268,6 +273,7 @@ impl ServedModel {
             sequence_creation: Mutex::new(()),
             idle: Mutex::new(vec![]),
             pressure_evictions: AtomicU64::new(0),
+            scheduler: batching::Scheduler::default(),
             max_sequences,
         }))
     }
@@ -895,6 +901,11 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                     "idle_sequences": m.as_ref().map(|m| m.idle.lock().unwrap().len()).unwrap_or(0),
                     "idle_pressure_evictions": m.as_ref().map(|m| m.pressure_evictions.load(Ordering::Relaxed)).unwrap_or(0),
                     "prefill_chunk_tokens": server.args.prefill_chunk_tokens,
+                    "continuous_batching": {
+                        "requested": server.args.continuous_batching,
+                        "single_model_enabled": server.args.continuous_batching
+                            && m.as_ref().is_some_and(|m| m.model.supports_continuous_batching()),
+                    },
                     "connections": server.connections.load(Ordering::Relaxed),
                     "router": server.router.as_ref().map(|r| r.snapshot()),
                 }),
@@ -1082,8 +1093,16 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 }
             };
             let pool = Arc::clone(&server.pool.read().unwrap());
-            pool.install(|| generate(server, stream, &loaded, lease, &parsed, &prompt,
-                routed.as_ref().map(|r| &r.route), request.path == "/v1/messages"))
+            let route = routed.as_ref().map(|r| &r.route);
+            let anthropic = request.path == "/v1/messages";
+            if server.args.continuous_batching && loaded.model.supports_continuous_batching() {
+                // Only the worker enters the compute pool. A waiting HTTP
+                // handler must never occupy a thread needed for its own job.
+                generate(server, stream, &loaded, lease, &parsed, &prompt, route, anthropic, Some(&pool))
+            } else {
+                pool.install(|| generate(server, stream, &loaded, lease, &parsed, &prompt,
+                    route, anthropic, None))
+            }
         }
         _ => json_response(stream, 404, &error_value("unknown native API route")),
     }
@@ -1180,7 +1199,12 @@ fn generate(
     prompt: &[u32],
     routing: Option<&Value>,
     anthropic: bool,
+    scheduled_pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Result<()> {
+    let generation_start = Instant::now();
+    let mut first_sample = None;
+    let mut last_sample = None;
+    let mut batch_stats = batching::Stats::default();
     let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let id = format!(
         "chatcmpl-native-{created}-{}",
@@ -1188,7 +1212,7 @@ fn generate(
     );
     let cached_prompt_tokens = lease.history.len();
     let mut insight_trace = server.insight.begin(prompt.len(), cached_prompt_tokens);
-    let state = lease.state.as_mut().unwrap();
+    let state = &mut lease.state;
     let start = Instant::now();
     let output = &mut lease.output;
     // Check disconnects during long prefill; final prefix returns actual logits.
@@ -1196,14 +1220,20 @@ fn generate(
         if disconnected(stream) {
             return Ok(());
         }
-        if let Err(e) = loaded.model.prefill_chunk_into(state, chunk, prompt.len(), output) {
+        let result = if let Some(pool) = scheduled_pool {
+            loaded.scheduler.execute(loaded, pool, state, output,
+                batching::Operation::Prefill(chunk.to_vec(), prompt.len()), false, &mut batch_stats)
+        } else {
+            loaded.model.prefill_chunk_into(state.as_mut().unwrap(), chunk, prompt.len(), output)
+        };
+        if let Err(e) = result {
             lease.cacheable = false;
             return json_response(stream, 503, &error_value(&format!("prefill failed: {e}")));
         }
         lease.history.extend_from_slice(chunk);
         let plan = loaded.model.host_memory_plan();
         if plan.recurrent_cache_bytes > 0 {
-            lease.snapshots.record(state, prompt.len(), plan.recurrent_cache_bytes / plan.state_slots);
+            lease.snapshots.record(state.as_mut().unwrap(), prompt.len(), plan.recurrent_cache_bytes / plan.state_slots);
         }
     }
     let prefill = start.elapsed();
@@ -1253,6 +1283,9 @@ fn generate(
                 finish = "stop";
                 break;
             }
+            let sampled_at = generation_start.elapsed();
+            first_sample.get_or_insert(sampled_at);
+            last_sample = Some(sampled_at);
             tokens.push(token);
             let previous = text.len();
             if let Some(next) = decode_token(token)? {
@@ -1294,8 +1327,15 @@ fn generate(
                 }
             }
             if n + 1 < request.max_tokens {
-                if let Err(e) = lookup.advance(&server.admission, &loaded.model, state, output,
-                    &lease.history, token, request.max_tokens - n - 1) {
+                let result = if let Some(pool) = scheduled_pool {
+                    let busy = server.admission.state.lock().unwrap().active > 1;
+                    loaded.scheduler.execute(loaded, pool, state, output,
+                        batching::Operation::Decode(token), busy, &mut batch_stats)
+                } else {
+                    lookup.advance(&server.admission, &loaded.model, state.as_mut().unwrap(), output,
+                        &lease.history, token, request.max_tokens - n - 1)
+                };
+                if let Err(e) = result {
                     lease.cacheable = false;
                     return Err(e);
                 }
@@ -1323,6 +1363,7 @@ fn generate(
     // Handle EOS, stop strings and disconnects before publishing this cache.
     // A failed rewind must also terminate an already-open event stream.
     let run = run.and_then(|()| {
+        let state = state.as_mut().context("missing final generation state")?;
         if !lookup.is_empty() && state.position() > lease.history.len() {
             loaded.model.rewind_speculative(state, lease.history.len())?;
         }
@@ -1341,7 +1382,15 @@ fn generate(
         return json_response(stream, 503, &error_value(&e.to_string()));
     }
     let decode_seconds = start.elapsed().as_secs_f64();
+    let inter_token = match (first_sample, last_sample) {
+        (Some(first), Some(last)) if tokens.len() > 1 =>
+            Some((last - first).as_secs_f64() / (tokens.len() - 1) as f64),
+        _ => None,
+    };
     let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,
+        "first_token_seconds":first_sample.map(|t| t.as_secs_f64()),
+        "mean_inter_token_seconds":inter_token,
+        "continuous_batching":batch_stats.report(scheduled_pool.is_some()),
         "recurrent_restored_tokens":lease.restored,"recurrent_checkpoints":lease.snapshots.len(),
         "prompt_lookup":lookup.report(),
         "decode_seconds":decode_seconds});

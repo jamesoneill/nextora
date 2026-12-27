@@ -654,6 +654,27 @@ impl RuntimeModel {
             _ => bail!("sequence belongs to another execution backend"),
         }
     }
+    pub(crate) fn supports_continuous_batching(&self) -> bool {
+        matches!(&self.execution, Execution::Cpu(_))
+            && matches!(self.config().architecture.as_str(), "qwen3" | "qwen3moe")
+    }
+
+    pub(crate) fn decode_batch(
+        &self, batch: &mut [(&mut RuntimeSequence, u32, &mut Step)],
+    ) -> Result<()> {
+        let Execution::Cpu(model) = &self.execution else {
+            bail!("batched decode requires CPU execution");
+        };
+        let mut rows = Vec::with_capacity(batch.len());
+        for (state, token, out) in batch {
+            let RuntimeSequence::Cpu(seq) = state.inner_mut() else {
+                bail!("batched decode requires CPU sequences");
+            };
+            rows.push((seq, *token, &mut **out));
+        }
+        model.decode_batch(&mut rows)
+    }
+
     /// The server may split a known prompt to check for client disconnects.
     /// Keep its output reusable at every completed chunk boundary.
     pub(crate) fn prefill_chunk_into(
