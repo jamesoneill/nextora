@@ -4,7 +4,7 @@ use crate::gguf::Gguf;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, Receiver, TrySendError, sync_channel},
     },
 };
@@ -15,6 +15,30 @@ const SCHEDULE_EVERY_DECODE_TOKENS: usize = 32;
 const HISTORY_LIMIT: u32 = 128;
 const STREAM_INTERVAL: usize = 4;
 const ONE_REQUEST_CAPACITY: usize = 1;
+const MAX_INTERVAL: usize = 128;
+
+/// The worker samples cumulative, model-local cache outcomes once per hint.
+/// Newly loaded matrices are unresolved until first demand or unused eviction.
+#[derive(Default)]
+struct Feedback {
+    used: u64,
+    unused: u64,
+}
+
+impl Feedback {
+    fn adjust(&mut self, interval: usize, totals: (u64, u64), blocked: bool) -> usize {
+        let used = totals.0.saturating_sub(self.used);
+        let unused = totals.1.saturating_sub(self.unused);
+        (self.used, self.unused) = totals;
+        if blocked || unused > used {
+            (interval * 2).min(MAX_INTERVAL)
+        } else if used > unused {
+            (interval / 2).max(STREAM_INTERVAL)
+        } else {
+            interval
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Forecast {
@@ -22,11 +46,20 @@ struct Forecast {
     samples: Vec<u32>,
     cursor: usize,
     last_hint: Vec<Option<usize>>,
+    // Count aggregate decode steps across sequences, independent of prompt
+    // offsets, KV rewinds and individual short-lived requests.
+    since_probe: usize,
 }
 
 impl Forecast {
     fn new(layers: usize, experts: usize) -> Self {
-        Self { counts: vec![vec![0; experts]; layers], samples: vec![0; layers], cursor: 0, last_hint: vec![None; layers] }
+        Self {
+            counts: vec![vec![0; experts]; layers],
+            samples: vec![0; layers],
+            cursor: 0,
+            last_hint: vec![None; layers],
+            since_probe: 0,
+        }
     }
 
     fn observe(&mut self, layer: usize, selected: &[(usize, f32)]) {
@@ -69,6 +102,8 @@ impl Forecast {
 
 #[derive(Debug, Default)]
 pub(super) struct Counts {
+    /// Zero selects the original fixed schedule. Only the worker updates a live interval.
+    pub(super) adaptive_interval: AtomicUsize,
     pub(super) scheduled: AtomicU64,
     pub(super) busy_skips: AtomicU64,
     pub(super) completed: AtomicU64,
@@ -88,19 +123,31 @@ pub(super) struct Prefetcher {
 }
 
 fn worker(source: Arc<Gguf>, receiver: Receiver<(usize, usize)>, counts: Arc<Counts>) {
+    let mut feedback = Feedback::default();
     while let Ok((layer, expert)) = receiver.recv() {
-        match source.prefetch_expert_triplet(layer, expert) {
+        let blocked = match source.prefetch_expert_triplet(layer, expert) {
             Ok(Some((_, bytes))) => {
                 counts.completed.fetch_add(1, Ordering::Relaxed);
                 counts.bytes_loaded.fetch_add(bytes as u64, Ordering::Relaxed);
+                false
             }
             Ok(None) => {
                 counts.budget_skips.fetch_add(1, Ordering::Relaxed);
+                true
             }
             Err(_) => {
                 // Opportunistic hints never fail user requests.
                 counts.errors.fetch_add(1, Ordering::Relaxed);
+                true
             }
+        };
+        let interval = counts.adaptive_interval.load(Ordering::Relaxed);
+        if interval != 0 {
+            let next = match source.prefetch_outcomes() {
+                Ok(totals) => feedback.adjust(interval, totals, blocked),
+                Err(_) => MAX_INTERVAL,
+            };
+            counts.adaptive_interval.store(next, Ordering::Relaxed);
         }
     }
 }
@@ -126,10 +173,14 @@ impl Prefetcher {
     pub(super) fn new(source: Arc<Gguf>, layers: usize, experts: usize) -> Self {
         // Explicit opt-in while target-device speed and contention remain
         // unverified. A merge must never silently introduce disk activity.
-        let streaming = prefetch_enabled(std::env::var("NEXTORA_MOE_NVME_STREAM").ok().as_deref());
-        let requested = streaming || prefetch_enabled(std::env::var("NEXTORA_MOE_PREFETCH").ok().as_deref());
+        let adaptive = prefetch_enabled(std::env::var("NEXTORA_MOE_ADAPTIVE_PREFETCH").ok().as_deref());
+        let streaming = !adaptive && prefetch_enabled(std::env::var("NEXTORA_MOE_NVME_STREAM").ok().as_deref());
+        let requested = adaptive || streaming || prefetch_enabled(std::env::var("NEXTORA_MOE_PREFETCH").ok().as_deref());
         let counts = Arc::new(Counts::default());
         let (sender, thread) = if requested && layers != 0 && experts != 0 {
+            if adaptive {
+                counts.adaptive_interval.store(SCHEDULE_EVERY_DECODE_TOKENS, Ordering::Relaxed);
+            }
             let (sender, receiver) = sync_channel(ONE_REQUEST_CAPACITY);
             let worker_counts = Arc::clone(&counts);
             match std::thread::Builder::new().name("nextora-moe-io".into())
@@ -137,6 +188,7 @@ impl Prefetcher {
             {
                 Ok(handle) => (Some(sender), Some(handle)),
                 Err(_) => {
+                    counts.adaptive_interval.store(0, Ordering::Relaxed);
                     counts.errors.fetch_add(1, Ordering::Relaxed);
                     (None, None)
                 }
@@ -157,11 +209,18 @@ impl Prefetcher {
     }
 
     pub(super) fn schedule(&self, position: usize, decode: bool) {
-        let interval = if self.streaming { STREAM_INTERVAL } else { SCHEDULE_EVERY_DECODE_TOKENS };
-        if !decode || position % interval != 0 { return }
         let Some(sender) = &self.sender else { return };
+        if !decode { return }
+        let adaptive = self.counts.adaptive_interval.load(Ordering::Relaxed);
+        let fixed = if self.streaming { STREAM_INTERVAL } else { SCHEDULE_EVERY_DECODE_TOKENS };
+        if adaptive == 0 && position % fixed != 0 { return }
         let Ok(mut forecast) = self.forecast.lock() else { return };
-        if let Some((layer, expert)) = forecast.prediction(self.streaming) {
+        if adaptive != 0 {
+            forecast.since_probe += 1;
+            if forecast.since_probe < adaptive { return }
+            forecast.since_probe = 0;
+        }
+        if let Some((layer, expert)) = forecast.prediction(self.streaming || adaptive != 0) {
             match sender.try_send((layer, expert)) {
                 Ok(()) => {
                     forecast.last_hint[layer] = Some(expert);
@@ -181,6 +240,73 @@ impl Prefetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_interval_uses_only_new_outcomes_and_honours_pressure() {
+        let mut feedback = Feedback::default();
+        let mut interval = SCHEDULE_EVERY_DECODE_TOKENS;
+        interval = feedback.adjust(interval, (24, 8), false);
+        assert_eq!(interval, 16);
+        assert_eq!(feedback.adjust(interval, (24, 8), false), 16);
+        interval = feedback.adjust(interval, (24, 12), false);
+        assert_eq!(interval, 32);
+        interval = feedback.adjust(interval, (28, 12), true);
+        assert_eq!(interval, 64);
+        for _ in 0..10 {
+            interval = feedback.adjust(interval, (28, 12), true);
+        }
+        assert_eq!(interval, MAX_INTERVAL);
+        for i in 1..=10 {
+            interval = feedback.adjust(interval, (28 + i, 12), false);
+        }
+        assert_eq!(interval, STREAM_INTERVAL);
+    }
+
+    #[test]
+    fn adaptive_worker_responds_to_a_real_host_lease_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-qwen3moe.gguf");
+        let mut model = Gguf::open(path).unwrap();
+        model.set_expert_cache_capacity(1024 * 1024).unwrap();
+        let source = Arc::new(model);
+        let counts = Arc::new(Counts::default());
+        counts.adaptive_interval.store(32, Ordering::Relaxed);
+        let (send, receive) = sync_channel(0);
+        let reader = Arc::clone(&source);
+        let stats = Arc::clone(&counts);
+        let handle = std::thread::spawn(move || worker(reader, receive, stats));
+        send.send((0, 0)).unwrap();
+        // Rendezvous on the second hint guarantees publication of the first.
+        send.send((0, 0)).unwrap();
+        assert!(source.expert_cached("blk.0.ffn_gate_exps.weight", 0).unwrap().is_owned());
+        send.send((0, 0)).unwrap();
+        drop(send);
+        handle.join().unwrap();
+        assert_eq!(counts.completed.load(Ordering::Relaxed), 3);
+        assert_eq!(counts.adaptive_interval.load(Ordering::Relaxed), 16);
+        assert!(source.prefetch_outcomes().unwrap().0 > 0);
+    }
+
+    #[test]
+    fn adaptive_probes_count_decode_across_short_requests_and_rotate() {
+        let (sender, receiver) = sync_channel(1);
+        let prefetch = Prefetcher {
+            forecast: Mutex::new(Forecast::new(1, 2)), sender: Some(sender), thread: None,
+            enabled: true, streaming: false, counts: Arc::new(Counts::default()),
+        };
+        prefetch.counts.adaptive_interval.store(32, Ordering::Relaxed);
+        for _ in 0..31 {
+            prefetch.observe(0, &[(0, 0.5), (1, 0.5)], true);
+            prefetch.schedule(1, true);
+            prefetch.schedule(32, false);
+        }
+        assert!(receiver.try_recv().is_err());
+        prefetch.schedule(1, true);
+        assert_eq!(receiver.try_recv().unwrap(), (0, 0));
+        prefetch.counts.adaptive_interval.store(4, Ordering::Relaxed);
+        for _ in 0..4 { prefetch.schedule(1, true); }
+        assert_eq!(receiver.try_recv().unwrap(), (0, 1));
+    }
 
     #[test]
     fn background_disk_prefetch_requires_explicit_opt_in() {

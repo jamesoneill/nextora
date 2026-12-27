@@ -9,6 +9,7 @@ mod insight;
 mod progress;
 mod recurrent;
 mod lookup;
+mod batching;
 mod router;
 mod tuning;
 use crate::runtime::LoadStep;
@@ -45,7 +46,7 @@ pub struct ServeArgs {
     pub router_config: Option<PathBuf>,
     #[command(flatten)]
     pub backend: BackendArgs,
-    /// Experimental Qwen3 CPU cache. Non-F32 formats are opt-in and lossy.
+    /// Qwen3 CPU cache. F32 and paged-f32 are lossless. Q8, Q4 and Q3 are lossy.
     #[arg(long, value_enum, default_value = "f32")]
     host_kv: crate::host_kv::Format,
     /// Total Qwen3.5 recurrent checkpoint allowance across all slots, in MiB.
@@ -76,6 +77,9 @@ pub struct ServeArgs {
     /// Prefill tokens per model call; tune using measured prefill and first-token latency.
     #[arg(long, default_value_t = 32)]
     pub prefill_chunk_tokens: usize,
+    /// Schedule prompt chunks and batch decode for ordinary Qwen3 CPU models.
+    #[arg(long, conflicts_with = "prompt_lookup")]
+    continuous_batching: bool,
     #[arg(long, default_value_t = 120)]
     pub queue_timeout_secs: u64,
     #[arg(long, default_value_t = 128)]
@@ -237,8 +241,13 @@ struct ServedModel {
     // Prevent replacement allocation until pressure disposal releases its buffers.
     sequence_creation: Mutex<()>,
     idle: Mutex<Vec<CachedSequence>>,
+    // One strong reference here and one per physical sequence (idle or
+    // leased). Creation is serialized under the idle lock. Moving a lease
+    // transfers its reference and eviction drops it after the state.
+    slots: Arc<()>,
     max_sequences: usize,
     pressure_evictions: AtomicU64,
+    scheduler: batching::Scheduler,
 }
 impl ServedModel {
     fn load(
@@ -267,55 +276,89 @@ impl ServedModel {
             template,
             sequence_creation: Mutex::new(()),
             idle: Mutex::new(vec![]),
+            slots: Arc::new(()),
             pressure_evictions: AtomicU64::new(0),
+            scheduler: batching::Scheduler::default(),
             max_sequences,
         }))
     }
+    fn spare_slot(&self) -> bool {
+        let limit = self.max_sequences.min(self.model.host_memory_plan().state_slots);
+        Arc::strong_count(&self.slots) - 1 < limit
+    }
+
+    // Caller holds the idle lock. The creation lock serializes replacement
+    // with pressure disposal, which can continue after removing a victim.
+    fn empty_sequence(&self, existing: Option<CachedSequence>) -> Result<CachedSequence> {
+        if let Some(mut s) = existing {
+            s.state.reset()?;
+            s.history.clear();
+            s.snapshots.clear();
+            s.output = Step::default();
+            s.cache_salt = None;
+            return Ok(s);
+        }
+        let _creation = self.sequence_creation.lock().unwrap();
+        if self.model.host_memory_plan().host_kv_format.paged() {
+            ensure!(self.spare_slot(), "paged sequence slot budget exhausted");
+        }
+        Ok(CachedSequence {
+            state: self.model.new_sequence()?,
+            snapshots: recurrent::Snapshots::default(),
+            history: vec![],
+            output: Step::default(),
+            cache_salt: None,
+            slot: self.slots.clone(),
+        })
+    }
+
     fn lease(self: &Arc<Self>, prompt: &[u32], cache_salt: Option<&str>) -> Result<SequenceLease> {
         ensure!(!self.model.is_decision_model(),
             "decision classifiers cannot lease a causal generation cache");
+        let paged = self.model.host_memory_plan().host_kv_format.paged();
         let mut idle = self.idle.lock().unwrap();
         let best = idle.iter().enumerate()
-            .map(|(i, s)| (i, s.reuse_length(prompt, cache_salt)))
+            .map(|(i, s)| (i, s.reuse_length(prompt, cache_salt, paged)))
             .filter(|(_, position)| *position > 0)
-            .max_by_key(|(_, position)| *position);
+            .max_by_key(|(i, position)| (*position, paged && *position == idle[*i].history.len()));
         let mut restored = 0;
+        let mut shared_page_tokens = 0;
         let cached = match best {
+            Some((i, position)) if paged && position < idle[i].history.len() => {
+                // Prefer recycling another slot to allocating a fresh one.
+                // With no spare capacity, rewind the donor in place instead.
+                if idle.len() > 1 || self.spare_slot() {
+                    let target = idle.iter().enumerate().filter(|(j, _)| *j != i)
+                        .min_by_key(|(j, s)| (!s.history.is_empty(), *j)).map(|(j, _)| j);
+                    let mut dst = self.empty_sequence(target.map(|j| idle.remove(j)))?;
+                    let donor = i - usize::from(target.is_some_and(|j| j < i));
+                    match (&mut dst.state, &idle[donor].state) {
+                        (RuntimeSequence::Cpu(to), RuntimeSequence::Cpu(from)) =>
+                            to.fork_paged_from(from, position)?,
+                        _ => bail!("paged prefixes require ordinary CPU sequences"),
+                    }
+                    dst.history.extend_from_slice(&prompt[..position]);
+                    shared_page_tokens = position;
+                    dst
+                } else {
+                    let mut s = idle.remove(i);
+                    self.model.rewind_speculative(&mut s.state, position)?;
+                    s.history.truncate(position);
+                    s.output = Step::default();
+                    s
+                }
+            }
             Some((i, position)) => {
-                // Keep idle states ordered by their most recent return to the pool.
                 let mut s = idle.remove(i);
                 if position < s.history.len() {
                     s.snapshots.restore(&mut s.state, position)?;
                     s.history.truncate(position);
-                    // No logits are stored in a recurrent checkpoint. At least
-                    // one token is always replayed before sampling.
                     s.output = Step::default();
                     restored = position;
                 }
                 s
             },
-            None => match idle.pop() {
-                Some(mut s) => {
-                    s.state.reset()?;
-                    s.history.clear();
-                    s.snapshots.clear();
-                    s.output = Step::default();
-                    s
-                }
-                None => {
-                    // The idle lock precedes the creation lock in both paths.
-                    // A removed pressure victim must finish freeing its buffers
-                    // before allocating a replacement against the same budget.
-                    let _creation = self.sequence_creation.lock().unwrap();
-                    CachedSequence {
-                        state: self.model.new_sequence()?,
-                        snapshots: recurrent::Snapshots::default(),
-                        history: vec![],
-                        output: Step::default(),
-                        cache_salt: None,
-                    }
-                },
-            },
+            None => self.empty_sequence(idle.pop())?,
         };
         Ok(SequenceLease {
             owner: self.clone(),
@@ -323,9 +366,11 @@ impl ServedModel {
             history: cached.history,
             snapshots: cached.snapshots,
             restored,
+            shared_page_tokens,
             output: cached.output,
             cache_salt: cache_salt.map(str::to_owned),
             cacheable: true,
+            slot: Some(cached.slot),
         })
     }
 
@@ -370,8 +415,22 @@ fn reusable_prefix(
 ) -> bool {
     !history.is_empty() && history_salt == requested_salt && prompt.starts_with(history)
 }
+// An exact executed history already owns its logits and may move wholesale.
+// For a branch, retain whole matching pages and replay at least one token
+// to reconstruct logits. Never consult a paged history without a namespace.
+fn paged_prefix(history: &[u32], history_salt: Option<&str>, prompt: &[u32], salt: Option<&str>) -> usize {
+    use crate::host_kv::PAGE_TOKENS;
+    if salt.is_none_or(|s| s.trim().is_empty()) || history_salt != salt { return 0; }
+    if prompt.starts_with(history) { return history.len(); }
+    let common = history.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    common.min(prompt.len().saturating_sub(1)) / PAGE_TOKENS * PAGE_TOKENS
+}
+
 impl CachedSequence {
-    fn reuse_length(&self, prompt: &[u32], salt: Option<&str>) -> usize {
+    fn reuse_length(&self, prompt: &[u32], salt: Option<&str>, paged: bool) -> usize {
+        if paged {
+            return paged_prefix(&self.history, self.cache_salt.as_deref(), prompt, salt);
+        }
         if reusable_prefix(&self.history, self.cache_salt.as_deref(), prompt, salt) {
             self.history.len()
         } else if self.cache_salt.as_deref() == salt {
@@ -388,16 +447,19 @@ struct CachedSequence {
     history: Vec<u32>,
     output: Step,
     cache_salt: Option<String>,
+    slot: Arc<()>,
 }
 struct SequenceLease {
     snapshots: recurrent::Snapshots,
     restored: usize,
+    shared_page_tokens: usize,
     owner: Arc<ServedModel>,
     state: Option<RuntimeSequence>,
     history: Vec<u32>,
     output: Step,
     cache_salt: Option<String>,
     cacheable: bool,
+    slot: Option<Arc<()>>,
 }
 impl Drop for SequenceLease {
     fn drop(&mut self) {
@@ -424,6 +486,7 @@ impl Drop for SequenceLease {
                         Step::default()
                     },
                     cache_salt: if valid { self.cache_salt.take() } else { None },
+                    slot: self.slot.take().expect("leased sequence owns one slot"),
                 });
             }
         }
@@ -895,6 +958,11 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                     "idle_sequences": m.as_ref().map(|m| m.idle.lock().unwrap().len()).unwrap_or(0),
                     "idle_pressure_evictions": m.as_ref().map(|m| m.pressure_evictions.load(Ordering::Relaxed)).unwrap_or(0),
                     "prefill_chunk_tokens": server.args.prefill_chunk_tokens,
+                    "continuous_batching": {
+                        "requested": server.args.continuous_batching,
+                        "single_model_enabled": server.args.continuous_batching
+                            && m.as_ref().is_some_and(|m| m.model.supports_continuous_batching()),
+                    },
                     "connections": server.connections.load(Ordering::Relaxed),
                     "router": server.router.as_ref().map(|r| r.snapshot()),
                 }),
@@ -1082,8 +1150,16 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 }
             };
             let pool = Arc::clone(&server.pool.read().unwrap());
-            pool.install(|| generate(server, stream, &loaded, lease, &parsed, &prompt,
-                routed.as_ref().map(|r| &r.route), request.path == "/v1/messages"))
+            let route = routed.as_ref().map(|r| &r.route);
+            let anthropic = request.path == "/v1/messages";
+            if server.args.continuous_batching && loaded.model.supports_continuous_batching() {
+                // Only the worker enters the compute pool. A waiting HTTP
+                // handler must never occupy a thread needed for its own job.
+                generate(server, stream, &loaded, lease, &parsed, &prompt, route, anthropic, Some(&pool))
+            } else {
+                pool.install(|| generate(server, stream, &loaded, lease, &parsed, &prompt,
+                    route, anthropic, None))
+            }
         }
         _ => json_response(stream, 404, &error_value("unknown native API route")),
     }
@@ -1180,7 +1256,12 @@ fn generate(
     prompt: &[u32],
     routing: Option<&Value>,
     anthropic: bool,
+    scheduled_pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Result<()> {
+    let generation_start = Instant::now();
+    let mut first_sample = None;
+    let mut last_sample = None;
+    let mut batch_stats = batching::Stats::default();
     let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let id = format!(
         "chatcmpl-native-{created}-{}",
@@ -1188,7 +1269,7 @@ fn generate(
     );
     let cached_prompt_tokens = lease.history.len();
     let mut insight_trace = server.insight.begin(prompt.len(), cached_prompt_tokens);
-    let state = lease.state.as_mut().unwrap();
+    let state = &mut lease.state;
     let start = Instant::now();
     let output = &mut lease.output;
     // Check disconnects during long prefill; final prefix returns actual logits.
@@ -1196,14 +1277,20 @@ fn generate(
         if disconnected(stream) {
             return Ok(());
         }
-        if let Err(e) = loaded.model.prefill_chunk_into(state, chunk, prompt.len(), output) {
+        let result = if let Some(pool) = scheduled_pool {
+            loaded.scheduler.execute(loaded, pool, state, output,
+                batching::Operation::Prefill(chunk.to_vec(), prompt.len()), false, &mut batch_stats)
+        } else {
+            loaded.model.prefill_chunk_into(state.as_mut().unwrap(), chunk, prompt.len(), output)
+        };
+        if let Err(e) = result {
             lease.cacheable = false;
             return json_response(stream, 503, &error_value(&format!("prefill failed: {e}")));
         }
         lease.history.extend_from_slice(chunk);
         let plan = loaded.model.host_memory_plan();
         if plan.recurrent_cache_bytes > 0 {
-            lease.snapshots.record(state, prompt.len(), plan.recurrent_cache_bytes / plan.state_slots);
+            lease.snapshots.record(state.as_mut().unwrap(), prompt.len(), plan.recurrent_cache_bytes / plan.state_slots);
         }
     }
     let prefill = start.elapsed();
@@ -1253,6 +1340,9 @@ fn generate(
                 finish = "stop";
                 break;
             }
+            let sampled_at = generation_start.elapsed();
+            first_sample.get_or_insert(sampled_at);
+            last_sample = Some(sampled_at);
             tokens.push(token);
             let previous = text.len();
             if let Some(next) = decode_token(token)? {
@@ -1294,8 +1384,15 @@ fn generate(
                 }
             }
             if n + 1 < request.max_tokens {
-                if let Err(e) = lookup.advance(&server.admission, &loaded.model, state, output,
-                    &lease.history, token, request.max_tokens - n - 1) {
+                let result = if let Some(pool) = scheduled_pool {
+                    let busy = server.admission.state.lock().unwrap().active > 1;
+                    loaded.scheduler.execute(loaded, pool, state, output,
+                        batching::Operation::Decode(token), busy, &mut batch_stats)
+                } else {
+                    lookup.advance(&server.admission, &loaded.model, state.as_mut().unwrap(), output,
+                        &lease.history, token, request.max_tokens - n - 1)
+                };
+                if let Err(e) = result {
                     lease.cacheable = false;
                     return Err(e);
                 }
@@ -1323,6 +1420,7 @@ fn generate(
     // Handle EOS, stop strings and disconnects before publishing this cache.
     // A failed rewind must also terminate an already-open event stream.
     let run = run.and_then(|()| {
+        let state = state.as_mut().context("missing final generation state")?;
         if !lookup.is_empty() && state.position() > lease.history.len() {
             loaded.model.rewind_speculative(state, lease.history.len())?;
         }
@@ -1341,10 +1439,21 @@ fn generate(
         return json_response(stream, 503, &error_value(&e.to_string()));
     }
     let decode_seconds = start.elapsed().as_secs_f64();
-    let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,
+    let inter_token = match (first_sample, last_sample) {
+        (Some(first), Some(last)) if tokens.len() > 1 =>
+            Some((last - first).as_secs_f64() / (tokens.len() - 1) as f64),
+        _ => None,
+    };
+    let mut timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,
+        "first_token_seconds":first_sample.map(|t| t.as_secs_f64()),
+        "mean_inter_token_seconds":inter_token,
+        "continuous_batching":batch_stats.report(scheduled_pool.is_some()),
         "recurrent_restored_tokens":lease.restored,"recurrent_checkpoints":lease.snapshots.len(),
         "prompt_lookup":lookup.report(),
         "decode_seconds":decode_seconds});
+    if loaded.model.host_memory_plan().host_kv_format.paged() {
+        timings["shared_page_tokens"] = json!(lease.shared_page_tokens);
+    }
     if disconnected(stream) {
         return Ok(());
     }
@@ -1530,6 +1639,27 @@ mod tests {
         let ipv6 = "fd00::9070".parse().unwrap();
         assert!(host_allowed("[fd00::9070]:9070", ipv6));
         assert!(!host_allowed("[fd00::9071]:9070", ipv6));
+    }
+
+    #[test]
+    fn paged_prefix_requires_exact_nonblank_namespace_and_executed_tokens() {
+        use crate::host_kv::PAGE_TOKENS as P;
+        let history = vec![5; 2 * P + 3];
+        let salt = Some("conversation-a");
+        let mut branch = history.clone();
+        branch[P + 1] = 6;
+        for absent in [None, Some(""), Some("  ")] {
+            assert_eq!(paged_prefix(&history, absent, &branch, absent), 0);
+            assert_eq!(paged_prefix(&history, absent, &history, absent), 0);
+        }
+        assert_eq!(paged_prefix(&history, salt, &branch, Some("conversation-b")), 0);
+        assert_eq!(paged_prefix(&history, salt, &branch, Some("conversation-a ")), 0);
+        assert_eq!(paged_prefix(&history, salt, &branch, salt), P);
+        assert_eq!(paged_prefix(&history, salt, &history[..2 * P], salt), P);
+        assert_eq!(paged_prefix(&history, salt, &history[..P], salt), 0);
+        assert_eq!(paged_prefix(&history, salt, &history, salt), history.len());
+        branch[P - 1] = 7;
+        assert_eq!(paged_prefix(&history, salt, &branch, salt), 0);
     }
 
     #[test]

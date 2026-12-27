@@ -35,7 +35,7 @@ class MatrixTests(unittest.TestCase):
             ("ctx", "bench-prompt-tokens", "decode-steps", "requests", "reps", "warmup")]
         self.assertEqual(prompt + steps, ctx)
         fmt = options["--host-kv"]
-        checksum = 2**64 - (2 if fmt == "q3" else 1)
+        checksum = 2**64 - (2 if fmt.removeprefix("paged-") == "q3" else 1)
         report = {
             "engine": "nextora-native", "engine_version": "fixture", "model": options["--model"],
             "worker_threads": 4, "model_file_bytes": 7, "concurrent_requests": n,
@@ -80,6 +80,29 @@ class MatrixTests(unittest.TestCase):
 
     def test_tiny_subset(self):
         self.assertEqual(self.invoke("--contexts", "64", "--decode-steps", "4", "--requests", "1", "--reps", "1"), 4)
+
+    def test_paged_matrix_pairs_matching_precision(self):
+        self.assertEqual(self.invoke("--include-paged", "--contexts", "67", "--decode-steps", "4"), 24)
+        rows = json.loads(self.output.read_text(encoding="utf-8"))["runs"]
+        for flat, paged in zip(rows[::2], rows[1::2], strict=True):
+            self.assertEqual(paged["host_kv"], "paged-" + flat["host_kv"])
+            self.assertEqual(paged["requests"], flat["requests"])
+            self.assertEqual(paged["greedy_checksum_hex"], flat["greedy_checksum_hex"])
+            self.assertEqual(paged["state_reserve_bytes_saved_vs_flat"], 80 if flat["host_kv"] == "f32" else 0)
+            self.assertEqual(paged["prefill_rate_ratio_vs_flat"], 1)
+            self.assertEqual(paged["decode_rate_ratio_vs_flat"], 1)
+
+    def test_paged_drift_blocks_report_publication(self):
+        def drift(report):
+            if report["runtime"]["kv_precision"] == "PAGED-Q3":
+                for sample in report["samples"]:
+                    sample["greedy_checksum"] = [123] * report["concurrent_requests"]
+
+        self.fault = drift
+        self.output.write_text("old")
+        with self.assertRaisesRegex(SystemExit, "paged-q3 greedy checksum differs"):
+            self.invoke("--include-paged")
+        self.assertEqual(self.output.read_text(), "old")
 
     def test_rejects_invalid_reports_and_preserves_previous_file(self):
         self.output.write_text("old")

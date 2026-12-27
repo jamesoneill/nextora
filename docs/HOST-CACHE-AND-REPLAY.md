@@ -7,6 +7,7 @@ The new storage formats, replay, prompt lookup and hidden-vector endpoint are op
 | Option | Scope | Behaviour |
 | --- | --- | --- |
 | `--host-kv q8`, `q4` or `q3` | Qwen3 and Qwen3 MoE on an explicit CPU backend, in generate, bench or single-model serve | Quantises keys and values in blocks of 32 as the model appends tokens. The default remains F32. |
+| `--host-kv paged-f32`, `paged-q8`, `paged-q4` or `paged-q3` | Same CPU path as above | Allocates KV history in 64-token pages. The suffix selects the existing numeric format. |
 | `--recurrent-cache-mib 256` | Single-model Qwen3.5 serve with CPU state | Reserves a total of 256 MiB across all sequence slots. Divide this value by the active slot limit to obtain each slot's allowance. |
 | `--prompt-lookup` | Single-model Qwen3 and Qwen3 MoE serve | Checks prompt repeats against target logits for plain greedy requests. Only one active request with no waiting requests can start a new speculative block. |
 | `--hidden-embeddings` | Qwen3 and Qwen3 MoE, including managed models | Enables a single raw text input on `POST /v1/embeddings`. Returns the L2-normalised final hidden vector for the last input token. |
@@ -15,7 +16,71 @@ These flags belong to the running process. Supply them on each launch. The route
 
 The CPU packed cache uses 36 bytes per full row block for Q8, 24 for Q4 and 20 for Q3, including scale and offset metadata. The corresponding F32 block is 128 bytes. Short final blocks store only their encoded coordinates and metadata. The planner sums each K and V projection separately before allowing for vector growth, working memory and concurrent slots. These block sizes do not predict total process memory. Q8 uses a signed byte and scale. Q4 and Q3 use minimum-offset affine quantisation. Quality and speed can regress. This code leaves Vulkan Q4_64 and GGUF weights unchanged.
 
-The normal CPU attention path shares KV reads across groups of two or four sibling query heads where possible. The grouped score array is capped at 1 MiB. Large inputs use the existing scalar path. Expert reads reserve their unpublished payload, let go of the cache mutex for disk I/O and recheck the available budget before publishing. Existing immutable leases remain valid. Optional background reads still require `NEXTORA_MOE_PREFETCH=1`.
+The normal CPU attention path shares KV reads across groups of two or four sibling query heads where possible. The grouped score array is capped at 1 MiB. Large inputs use the existing scalar path. Expert reads reserve their unpublished payload, let go of the cache mutex for disk I/O and recheck the available budget before publishing. Existing immutable leases remain valid. Background expert reads are opt-in. See [adaptive prefetch](ADAPTIVE-PREFETCH.md) for the available policies.
+
+## Paged CPU history
+
+Use `--backend cpu --host-kv paged-f32` to compare paging with the default
+F32 cache without quantising the history. For a quantised comparison, pair
+`q4` with `paged-q4`, for example. Keep the model, prompt, slot count and
+context fixed. Inspect `host_memory_plan.host_kv_format` and
+`host_memory_plan.state_reserve_bytes` in the runtime report.
+
+Each layer of each sequence owns its page table. On the first token, the
+engine reserves the table and allocates one payload page. New pages hold up
+to 64 token pairs, clipped to the remaining context. Attention visits the
+initialised rows in token order across pages and applies one softmax per
+head over the whole prefix. Rolling back discards later pages and shortens
+the last retained page. Reset releases every payload page and keeps the
+empty table. A shared page remains live until its last owner releases it.
+
+In paged CPU serve mode, send a separate, unpredictable `cache_salt` for
+each conversation. Omitting the salt disables reuse. The API rejects empty salts and whitespace-only salts cannot share pages.
+For the same loaded model and an exactly matching salt, the server compares
+the actual token IDs against completed histories in idle slots. A complete
+executed history can move to the request with its logits. After an edit,
+the server can share full 64-token pages with another slot and replay the
+remaining suffix, always including at least one token to recompute logits.
+For example, a change after 150 matching tokens can reuse 128 tokens.
+If no second slot is available, the server rewinds the donor in place.
+No writable tail is shared. A write after rewinding inside a shared page
+copies the retained rows to private storage first.
+
+Inspect `timings.shared_page_tokens` for tokens forked from another slot and
+`usage.prompt_tokens_details.cached_tokens` for total reuse. A shared count
+of zero can indicate whole-history reuse or an in-place rewind. Eviction,
+model replacement and reset can remove donors. The ordinary contiguous
+cache keeps its existing namespace and reuse rules.
+
+For each layer and slot the planner charges the full configured context
+times the combined K and V row size, plus the table entry, vector header and
+reference counters per page. With multiple slots and context above 64 tokens,
+it allows an extra page per slot for a concurrent copy during rollback.
+Sharing never reduces the reservation or increases the slot limit.
+The planner retains the usual scratch allowance. This replaces the growth allowance
+for a single expanding history vector. The result is a planning estimate.
+Allocator overhead, operating-system page reuse and measured throughput depend
+on the host. The paged F32 path scans one query head at a time and can run
+slower than the contiguous grouped implementation. Paging is CPU-only.
+
+Run the CPU regression tests from the repository root.
+
+```bash
+cargo test --locked -p nextora-engine --lib host_kv
+cargo test --locked -p nextora-engine --lib paged_
+```
+
+For a short end-to-end check with a release binary, run
+
+```bash
+python scripts/benchmark-host-kv.py --binary target/release/nextora --model tests/fixtures/tiny-qwen3.gguf --contexts 67 --decode-steps 4 --requests 1 --reps 1 --include-paged --output artifacts/paged-kv.json
+```
+
+`--include-paged` pairs each layout with its matching flat precision,
+reports planned memory differences and timing ratios, and stops before
+writing a report if a pair produces different greedy checksums. The tiny
+checkpoint exercises the page boundary. Use representative weights and
+repeated trials for performance measurements.
 
 ## Replay behaviour
 

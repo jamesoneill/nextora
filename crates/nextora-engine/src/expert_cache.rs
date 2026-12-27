@@ -15,6 +15,8 @@ pub(super) struct OwnedBytes(pub(super) Vec<u8>);
 struct Entry {
     bytes: Arc<OwnedBytes>,
     touched: u128,
+    // True only until the first real lease of a newly predicted matrix.
+    predicted: bool,
 }
 
 #[derive(Debug, Default)]
@@ -34,11 +36,43 @@ struct State {
     mapped_bypasses: u64,
     prefill_hits: u64,
     prefill_misses: u64,
+    prefetch_used_bytes: u64,
+    prefetch_unused_evicted_bytes: u64,
     direct_expert_loads: u64,
     buffered_expert_loads: u64,
     direct_fallbacks: u64,
     payload_bytes_read: u64,
     read_errors: u64,
+}
+
+impl State {
+    /// Consume the prediction marker atomically with the lease. Startup warmup,
+    /// repeat hints and repeated leases cannot manufacture successful reads.
+    fn acquire(&mut self, key: TensorKey, touch: Option<u128>) -> Option<Arc<OwnedBytes>> {
+        let entry = self.entries.get_mut(&key)?;
+        if entry.predicted {
+            entry.predicted = false;
+            self.prefetch_used_bytes = self.prefetch_used_bytes.saturating_add(entry.bytes.0.len() as u64);
+        }
+        if let Some(touched) = touch {
+            self.recency.remove(&(entry.touched, key));
+            self.recency.insert((touched, key));
+            entry.touched = touched;
+        }
+        Some(Arc::clone(&entry.bytes))
+    }
+
+    fn evict(&mut self, key: TensorKey) {
+        let entry = self.entries.remove(&key).expect("victim belongs to locked cache");
+        self.recency.remove(&(entry.touched, key));
+        let bytes = entry.bytes.0.len();
+        self.resident -= bytes;
+        self.evictions = self.evictions.saturating_add(1);
+        if entry.predicted {
+            self.prefetch_unused_evicted_bytes =
+                self.prefetch_unused_evicted_bytes.saturating_add(bytes as u64);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -92,6 +126,10 @@ pub struct ExpertCacheStats {
     pub mapped_bypasses: u64,
     pub prefill_hits: u64,
     pub prefill_misses: u64,
+    /// Newly prefetched payload subsequently leased, counted once per admission.
+    pub prefetch_used_bytes: u64,
+    /// Prefetched payload evicted before either a prefill or decode lease.
+    pub prefetch_unused_evicted_bytes: u64,
     pub direct_expert_loads: u64,
     pub buffered_expert_loads: u64,
     pub direct_fallbacks: u64,
@@ -101,6 +139,13 @@ pub struct ExpertCacheStats {
 }
 
 impl ExpertCache {
+    /// Sample two counters without walking the resident set to compute pinned bytes.
+    pub(super) fn prefetch_outcomes(&self) -> Result<(u64, u64)> {
+        let state = self.state.lock()
+            .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
+        Ok((state.prefetch_used_bytes, state.prefetch_unused_evicted_bytes))
+    }
+
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             capacity: AtomicUsize::new(capacity),
@@ -124,11 +169,7 @@ impl ExpertCache {
                 break;
             }
             if state.entries.get(&key).is_some_and(|entry| Arc::strong_count(&entry.bytes) == 1) {
-                let entry = state.entries.remove(&key)
-                    .expect("unleased victim belongs to locked cache");
-                state.recency.remove(&(entry.touched, key));
-                state.resident -= entry.bytes.0.len();
-                state.evictions = state.evictions.saturating_add(1);
+                state.evict(key);
             }
         }
         Ok(())
@@ -157,12 +198,7 @@ impl ExpertCache {
             .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
         state.clock = state.clock.saturating_add(1);
         let touched = state.clock;
-        if let Some(entry) = state.entries.get_mut(&key) {
-            let previous = entry.touched;
-            entry.touched = touched;
-            let data = Arc::clone(&entry.bytes);
-            state.recency.remove(&(previous, key));
-            state.recency.insert((touched, key));
+        if let Some(data) = state.acquire(key, Some(touched)) {
             state.hits = state.hits.saturating_add(1);
             return Ok(Some(data));
         }
@@ -199,13 +235,7 @@ impl ExpertCache {
                 return Ok(None);
             }
             for victim in victims {
-                let entry = state
-                    .entries
-                    .remove(&victim)
-                    .expect("victim belongs to locked cache");
-                state.recency.remove(&(entry.touched, victim));
-                state.resident -= entry.bytes.0.len();
-                state.evictions = state.evictions.saturating_add(1);
+                state.evict(victim);
             }
         }
         state.loading = Some(key);
@@ -228,6 +258,7 @@ impl ExpertCache {
             Entry {
                 bytes: Arc::clone(&bytes),
                 touched,
+                predicted: false,
             },
         );
         state.recency.insert((touched, key));
@@ -282,6 +313,15 @@ impl ExpertCache {
     pub(super) fn warm_batch(
         &self,
         entries: &[(TensorKey, usize)],
+        load: impl FnMut(TensorKey, usize) -> Result<LoadedBytes>,
+    ) -> Result<Option<(usize, usize)>> {
+        self.fill_batch(entries, false, load)
+    }
+
+    pub(super) fn fill_batch(
+        &self,
+        entries: &[(TensorKey, usize)],
+        predicted: bool,
         mut load: impl FnMut(TensorKey, usize) -> Result<LoadedBytes>,
     ) -> Result<Option<(usize, usize)>> {
         let unique: BTreeSet<_> = entries.iter().map(|(key, _)| *key).collect();
@@ -341,7 +381,7 @@ impl ExpertCache {
         for (key, bytes) in loaded {
             state.clock = state.clock.saturating_add(1);
             let touched = state.clock;
-            state.entries.insert(key, Entry { bytes, touched });
+            state.entries.insert(key, Entry { bytes, touched, predicted });
             state.recency.insert((touched, key));
         }
         state.resident += needed;
@@ -355,10 +395,7 @@ impl ExpertCache {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("expert cache lock poisoned"))?;
-        let bytes = state
-            .entries
-            .get(&key)
-            .map(|entry| Arc::clone(&entry.bytes));
+        let bytes = state.acquire(key, None);
         if bytes.is_some() {
             state.hits = state.hits.saturating_add(1);
             state.prefill_hits = state.prefill_hits.saturating_add(1);
@@ -392,6 +429,8 @@ impl ExpertCache {
             mapped_bypasses: state.mapped_bypasses,
             prefill_hits: state.prefill_hits,
             prefill_misses: state.prefill_misses,
+            prefetch_used_bytes: state.prefetch_used_bytes,
+            prefetch_unused_evicted_bytes: state.prefetch_unused_evicted_bytes,
             direct_expert_loads: state.direct_expert_loads,
             buffered_expert_loads: state.buffered_expert_loads,
             direct_fallbacks: state.direct_fallbacks,
@@ -417,6 +456,37 @@ mod tests {
 
     fn payload(length: usize) -> LoadedBytes {
         LoadedBytes { bytes: vec![3; length], method: ReadMethod::Memory, direct_fallback: false }
+    }
+
+    #[test]
+    fn prediction_outcomes_exclude_warmup_replays_and_unpublished_reads() {
+        let cache = ExpertCache::new(12);
+        let ranges = [(key(0, 4), 4), (key(4, 4), 4), (key(8, 4), 4)];
+        cache.warm_batch(&ranges[..1], |_, n| Ok(payload(n))).unwrap();
+        assert!(cache.fill_batch(&ranges, true, |_, _| anyhow::bail!("failed")).is_err());
+        assert_eq!(cache.prefetch_outcomes().unwrap(), (0, 0));
+        assert_eq!(cache.fill_batch(&ranges, true, |_, n| Ok(payload(n))).unwrap(), Some((2, 8)));
+        let pinned = cache.prefill_lease(key(4, 4)).unwrap().unwrap();
+        drop(cache.lease(key(0, 4), &[1; 4]).unwrap());
+        assert_eq!(cache.fill_batch(&ranges, true, |_, _| panic!("resident")).unwrap(), Some((0, 0)));
+        drop(cache.lease(key(4, 4), &[1; 4]).unwrap());
+        cache.resize(0).unwrap();
+        assert_eq!(cache.prefetch_outcomes().unwrap(), (4, 4));
+        drop(pinned);
+        cache.resize(0).unwrap();
+        assert_eq!(cache.prefetch_outcomes().unwrap(), (4, 4));
+    }
+
+    #[test]
+    fn prefetch_demand_and_lru_eviction_resolve_each_matrix_once() {
+        let cache = ExpertCache::new(12);
+        let ranges = [(key(0, 4), 4), (key(4, 8), 8)];
+        cache.fill_batch(&ranges, true, |_, n| Ok(payload(n))).unwrap();
+        drop(cache.lease(key(4, 8), &[0; 8]).unwrap());
+        drop(cache.lease(key(12, 4), &[0; 4]).unwrap());
+        let stats = cache.stats().unwrap();
+        assert_eq!((stats.prefetch_used_bytes, stats.prefetch_unused_evicted_bytes), (8, 4));
+        assert_eq!((stats.resident_bytes, stats.evictions), (12, 1));
     }
 
     #[test]

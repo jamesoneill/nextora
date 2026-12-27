@@ -582,10 +582,13 @@ impl QwenGpuModel {
         value["cpu_gpu_transfer_overlap_batches"] =
             json!(self.cpu_gpu_overlap_batches.load(Ordering::Relaxed));
         let counts = &self.prefetch.counts;
+        let adaptive_interval = counts.adaptive_interval.load(Ordering::Relaxed);
         value["predictive_host_prefetch"] = json!({
             "policy": "bounded_non_eviction_host_triplets",
             "enabled": self.prefetch.enabled,
             "nvme_stream_mode": self.prefetch.streaming,
+            "adaptive": adaptive_interval != 0,
+            "adaptive_interval_decode_steps": (adaptive_interval != 0).then_some(adaptive_interval),
             "storage_device_verified": false,
             "scheduled": counts.scheduled.load(Ordering::Relaxed),
             "completed": counts.completed.load(Ordering::Relaxed),
