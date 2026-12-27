@@ -28,7 +28,9 @@ def frames():
     usage.update(choices=[], usage={"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10,
                                     "prompt_tokens_details": {"cached_tokens": 0}},
                  timings={"prefill_seconds": .1, "decode_seconds": .05, "cached_prompt_tokens": 0,
-                          "continuous_batching": {"enabled": True},
+                          "continuous_batching": {"enabled": True, "prefill_turns": 1,
+                                                  "decode_steps": 2, "batched_steps": 1,
+                                                  "largest_decode_batch": 2, "single_retries": 0},
                           "first_token_seconds": .11, "mean_inter_token_seconds": .02})
     return [frame({"role": "assistant", "content": ""}), frame({"content": "ab"}),
             frame({"content": "c"}), frame({}, "length"), usage]
@@ -53,6 +55,21 @@ class Mixed(unittest.TestCase):
         self.assertTrue(row["continuous_batching"])
         self.assertEqual(row["latency_seconds"], end)
 
+    def test_scheduler_counters(self):
+        row = parse(frames())[1]
+        self.assertEqual((row["batched_steps"], row["largest_decode_batch"]), (1, 2))
+        for key, invalid in (("prefill_turns", 0), ("decode_steps", 3), ("batched_steps", 0),
+                             ("single_retries", 2), ("largest_decode_batch", 5),
+                             ("prefill_turns", True), ("single_retries", -1), ("enabled", False)):
+            packets = frames()
+            packets[-1]["timings"]["continuous_batching"][key] = invalid
+            with self.assertRaises(ValueError):
+                parse(packets)
+        packets = frames()
+        counts = packets[-1]["timings"]["continuous_batching"]
+        counts.update(dict.fromkeys(counts, 0), enabled=False)
+        self.assertEqual(parse(packets)[1]["batched_steps"], 0)
+
     def test_no_invented_intervals(self):
         packets = frames()
         packets[1]["choices"][0]["delta"]["content"] = ""
@@ -63,6 +80,7 @@ class Mixed(unittest.TestCase):
         self.assertIsNone(row["mean_inter_token_seconds"])
         self.assertIsNone(row["p95_text_gap_seconds"])
         self.assertIsNone(row["continuous_batching"])
+        self.assertIsNone(row["batched_steps"])
 
     def test_reject_unreliable_streams(self):
         for field, value in [("id", "other"), ("model", "changed"), ("object", "error")]:

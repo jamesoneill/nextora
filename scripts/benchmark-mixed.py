@@ -88,11 +88,24 @@ def read_stream(response, model, limit, start):
         else:
             require(mean is None, "one token cannot have an inter-token interval")
     batching = None
+    stats = dict.fromkeys(("prefill_turns", "decode_steps", "batched_steps",
+                           "largest_decode_batch", "single_retries"))
     if "continuous_batching" in timing:
-        batching = timing["continuous_batching"]["enabled"]
+        report = timing["continuous_batching"]
+        batching = report["enabled"]
         require(type(batching) is bool, "invalid continuous batching state")
+        stats = {k: count(report.get(k)) for k in stats}
+        turns, steps, grouped, width, retries = stats.values()
+        if batching:
+            require(1 <= turns <= prompt and generated - 1 <= steps <= generated
+                    and (finish != "length" or steps == generated - 1)
+                    and grouped + retries <= steps and width <= 4
+                    and (width > 0) == (steps > 0) and (width > 1) == (grouped > 0),
+                    "inconsistent scheduler counters")
+        else:
+            require(not any(stats.values()), "scheduler counters present while disabled")
     metrics = {
-        "continuous_batching": batching,
+        "continuous_batching": batching, **stats,
         "prompt_tokens": prompt, "completion_tokens": generated, "finish": finish,
         "prefill_seconds": seconds(timing["prefill_seconds"]),
         "decode_seconds": seconds(timing["decode_seconds"]),
@@ -260,15 +273,16 @@ def smoke(args):
         flags = ["--cpu"]
         if not args.baseline:
             flags.extend(["--continuous-batching", "--host-kv", "paged-f32"])
-        with validation.server(args.binary.resolve(), model, context=4096, backend=flags) as (port, _):
+        with validation.server(args.binary.resolve(), model, parallel=args.clients[0], context=4096, backend=flags) as (port, _):
             args.port, args.model, args.auth = port, model.name, False
             args.shards = [model]
             report = run(args, validation.KEY)
             if not args.baseline:
                 require(report["runtime"]["host_kv"] == "paged-f32", "paged CPU cache missing")
                 require(all(s["first_token_seconds"] is not None and s["mean_inter_token_seconds"] is not None
-                            and s["continuous_batching"] is True for s in report["samples"]),
-                        "native token timing or continuous batching missing")
+                            and s["continuous_batching"] is True and s["single_retries"] == 0
+                            for s in report["samples"]),
+                        "missing native timings, disabled scheduler or failed batch")
             report["synthetic_fixture"] = True
             return report
 
@@ -294,7 +308,8 @@ def main():
     fixture = sub.add_parser("smoke")
     fixture.add_argument("--binary", type=Path, required=True)
     fixture.add_argument("--baseline", action="store_true", help="use the original CPU path for comparison")
-    fixture.set_defaults(clients=[2], lines=64, rounds=2, timeout=30, max_tokens=32)
+    fixture.add_argument("--clients", type=int, choices=[2, 4], default=2)
+    fixture.set_defaults(lines=64, rounds=2, timeout=30, max_tokens=32)
     live = sub.add_parser("run")
     live.add_argument("--port", type=int, default=9070)
     live.add_argument("--auth", action="store_true")
@@ -314,7 +329,7 @@ def main():
         if not (args.model.strip() and 1 <= args.port <= 65535 and 1 <= args.timeout <= 86400
                 and 1 <= args.rounds <= 32 and 8 <= args.lines <= 8192 and 2 <= args.max_tokens <= 2048):
             parser.error("invalid model, port, timeout or workload")
-        args.clients = [args.clients]
+    args.clients = [args.clients]
     if args.output.exists():
         parser.error("output already exists")
     try:

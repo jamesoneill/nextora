@@ -11,7 +11,9 @@ python scripts/benchmark-mixed.py smoke --binary target/release/nextora --output
 On Windows, use `target/release/nextora.exe`. The smoke check starts a temporary
 authenticated CPU server with two slots, a tiny untrained Qwen3 MoE, continuous
 batching and `paged-f32`. It checks the reported cache mode, batching flag and
-token timings. Add `--baseline` to use the original CPU path, including on
+token timings, and rejects a failed group that needed single-row retries.
+Pass `--clients 4` for four simultaneous requests and eight cold replays.
+Add `--baseline` to use the original CPU path, including on
 older builds without token timing. These checks establish protocol behaviour.
 Use a trained checkpoint for performance comparisons.
 
@@ -71,6 +73,11 @@ greedy replay outside the measured rounds.
   connection to the first nonempty content event. `p95_text_gap_seconds`
   measures gaps between those events. Nextora can buffer several tokens in
   one event, so the two sets of measurements can differ.
+- `prefill_turns` and `decode_steps` count visits to the scheduler per request.
+  `batched_steps` counts the steps that actually shared a projection with
+  another request. `largest_decode_batch` measures the widest successful group.
+  `single_retries` counts fallbacks. A step shared by two requests appears
+  once in each of their samples. Older builds report null counters.
 - `in_flight_overlap_seconds` is the common interval of all client requests.
   The server can still execute them serially. A live run requires overlap.
   Smoke tests have no timing or minimum batch-size threshold.
