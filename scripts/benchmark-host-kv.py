@@ -99,10 +99,14 @@ def measure(args, ctx, requests, fmt):
 
 def sweep(args):
     identity, records, checksums = None, [], {}
+    formats = FORMATS
+    if args.include_paged:
+        formats = tuple(item for fmt in FORMATS for item in (fmt, "paged-" + fmt))
     started = time.monotonic()
     for ctx in args.contexts:
         for requests in args.requests:
-            for fmt in FORMATS:
+            flat = {}
+            for fmt in formats:
                 current, row = measure(args, ctx, requests, fmt)
                 if identity is None:
                     identity = current
@@ -112,11 +116,21 @@ def sweep(args):
                 require(checksums.setdefault(key, checksum) == checksum, "greedy result differs across client counts")
                 if fmt == "f32":
                     baseline = row
+                if fmt.startswith("paged-"):
+                    reference = flat[fmt.removeprefix("paged-")]
+                    require(checksum == reference["greedy_checksum_hex"],
+                            f"{fmt} greedy checksum differs from flat layout at {ctx} tokens, {requests} requests")
+                    row["state_reserve_bytes_saved_vs_flat"] = (
+                        reference["state_reserve_bytes"] - row["state_reserve_bytes"])
+                else:
+                    flat[fmt] = row
                 row["greedy_drift_vs_f32"] = checksum != baseline["greedy_checksum_hex"]
                 row["state_reserve_bytes_saved_vs_f32"] = baseline["state_reserve_bytes"] - row["state_reserve_bytes"]
                 for phase, unit in (("prefill", "tokens"), ("decode", "steps")):
                     name = f"median_aggregate_{phase}_{unit}_per_second"
                     row[f"{phase}_rate_ratio_vs_f32"] = row[name] / baseline[name]
+                    if fmt.startswith("paged-"):
+                        row[f"{phase}_rate_ratio_vs_flat"] = row[name] / reference[name]
                 records.append(row)
     return {"schema": "nextora.host_kv.v1", "engine": "nextora-native", "backend": "cpu",
             "runtime": identity, "repetitions": args.reps, "warmup_iterations_excluded": args.warmup,
@@ -130,6 +144,8 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--include-paged", action="store_true",
+                        help="pair each format with paged storage and require matching greedy checksums")
     parser.add_argument("--contexts", type=int, nargs="+", default=[4096, 16384, 32768])
     parser.add_argument("--requests", type=int, nargs="+", choices=(1, 2, 4), default=[1, 2, 4])
     parser.add_argument("--decode-steps", type=int, default=64)

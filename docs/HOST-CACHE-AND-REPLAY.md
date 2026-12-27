@@ -50,6 +50,18 @@ cargo test --locked -p nextora-engine --lib host_kv
 cargo test --locked -p nextora-engine --lib paged_
 ```
 
+For a short end-to-end check with a release binary, run
+
+```bash
+python scripts/benchmark-host-kv.py --binary target/release/nextora --model tests/fixtures/tiny-qwen3.gguf --contexts 67 --decode-steps 4 --requests 1 --reps 1 --include-paged --output artifacts/paged-kv.json
+```
+
+`--include-paged` pairs each layout with its matching flat precision,
+reports planned memory differences and timing ratios, and stops before
+writing a report if a pair produces different greedy checksums. The tiny
+checkpoint exercises the page boundary. Use representative weights and
+repeated trials for performance measurements.
+
 ## Replay behaviour
 
 Qwen3.5 keeps up to eight recurrent snapshots per slot at completed prefill chunk boundaries. Snapshots include recurrent arrays and reference the same sequence's attention prefix. No snapshot is taken if the allowance is too small. The service requires a matching cache salt and equal input tokens up to the replay boundary. It truncates later snapshots after an edit and replays at least one token to rebuild logits. Exact executed prefixes retain the existing fast path. Reclaiming a slot, resetting a sequence or restarting the service can remove the snapshots. The cache lives only in memory.
