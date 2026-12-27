@@ -56,7 +56,9 @@ shards and its tokenizer/template metadata.
 
 ## Serving controls informed by vLLM
 
-The native service retains **independent sequence slots**, not vLLM's continuous GPU batching or paged KV cache. The following safe serving controls allow measured tuning without changing model equations:
+The native service defaults to independent sequence slots. CPU batching and
+paged KV storage are separate experiments. These controls apply to both
+independent and scheduled serving.
 
 - `--prefill-chunk-tokens N`: 1–4096, default **32**. Larger chunks reduce the frequency of request-disconnect checks; they may change throughput and time to first token, so benchmark rather than assuming larger is faster.
 - `--max-queued-prompt-tokens N`: aggregate prompt-token budget for **waiting** requests (not active slots). Default **0** derives `context × parallel × 4`; queued requests exceeding the budget receive HTTP 429. This complements the existing request-count limit and adjusts on idle configuration changes.
@@ -72,13 +74,43 @@ Include `"cache_salt": "my-agent"` on each request from an agent that should reu
 
 Inspect `GET /v1/status` for queue prompt-token accounting and the configured prefill chunk size. Neither control alone improves token computation throughput; physical-GPU benchmarking is required.
 
+## Continuous batching on CPU
+
+To try four simultaneous chats on a local Qwen3 dense or Qwen3 MoE GGUF,
+replace the model path in this PowerShell command.
+
+```powershell
+.\target\release\nextora.exe serve --backend cpu --model C:\models\qwen3.gguf --parallel 4 --continuous-batching --prefill-chunk-tokens 32 --host-kv paged-f32
+```
+
+With `--continuous-batching`, one worker per eligible model alternates a
+waiting prompt chunk with ready decode steps. The oldest waiting prompt
+gets the next prefill turn. With a single ready decode and another admitted
+request, the worker waits up to 200 microseconds for more work. Groups of
+two to four sequences share dense weight rows. Each keeps its own attention
+history, expert choices, sampler and stopping rules. If a group fails, the
+engine rewinds the rows and retries each individually. Admission and queue
+limits still apply. Disconnects are checked between chunks and tokens.
+
+Other architectures and GPU execution retain independent scheduling. The
+flag conflicts with `--prompt-lookup`. Omit `--host-kv` to test the scheduler
+with the default contiguous F32 history. See the model and backend restrictions for
+[paged history](HOST-CACHE-AND-REPLAY.md#paged-cpu-history).
+
+Check `continuous_batching` in `GET /v1/status` for the requested and
+single-model settings. For each Chat Completions response inspect
+`timings.continuous_batching`, especially `batched_steps` and
+`largest_decode_batch`. In streaming mode request `stream_options.include_usage`.
+Compare [mixed workloads](MIXED-BENCHMARK.md) with identical prompts, context,
+thread and slot counts. Increasing the slot count alone does not enable this feature.
+
 ## Routing-guided, bounded host expert prefetch
 
 The Qwen3.8 native Vulkan path now observes **actual decode routing IDs** by
 layer and uses a conservative, frequency-based prediction to warm **host RAM**
 expert triplets for future decode requests. Only repeated hot selections qualify
 (at least 16 observations for the layer and at least 25% selection frequency).
-One candidate is scheduled every 32 decoded tokens using a per-layer
+In fixed mode one candidate is scheduled every 32 decoded tokens using a per-layer
 round-robin policy. Work is handled by one background worker with a queue of
 capacity one; if the queue is busy the hint is dropped, not accumulated.
 Background host prefetch is **disabled by default** while performance and
@@ -87,7 +119,10 @@ contention remain unverified on physical hardware. Set `NEXTORA_MOE_PREFETCH=1`
 experimental optimisation. Unset it or use `0` to disable it. Restart the
 service after changing the variable and compare against the disabled baseline.
 
-Key invariants:
+For feedback from actual host cache use and evictions, try
+[`NEXTORA_MOE_ADAPTIVE_PREFETCH=1`](ADAPTIVE-PREFETCH.md). Separately,
+[`NEXTORA_MOE_PIPELINED_UPLOAD=1`](PIPELINED-UPLOAD.md) lets the CPU pack the
+next window during a large Vulkan upload. Both options default to off.
 
 - **Prediction never changes routing or skips selected experts.** A mistaken
   prediction only consumes spare host-cache space and disk I/O.
@@ -214,7 +249,7 @@ workflow, memory-fit context search, RAM cache placement and benchmark scope.
   Responses must still fit inside the rendered prompt plus output budget.
 - **Admission:** one to four active requests, maximum queued requests and queue
   deadline. Additional requests share the same weights and compete for memory
-  and compute; this is not continuous batching or a speed multiplier.
+  and compute. Scheduling is a separate process option.
 - **Memory:** native GPU allocation cap, owned expert-RAM cap, OS memory margin
   and bounded expert warmup. Zero GPU cap selects the existing automatic
   budget. Blank expert RAM means automatic; zero disables that cache.
@@ -376,8 +411,8 @@ about currently free VRAM. `--vram-mib` sets an explicit owned-allocation limit.
 Allocation failure is an error; it does not establish a hardware performance
 result. Additional request states can evict unleased cache entries to fit.
 
-This release has no continuous batching, async CPU/GPU expert overlap, MTP or
-quantized KV. GPU queues share the physical card. Four independent requests can
+Continuous batching currently applies to the CPU path above. Vulkan uploads
+can overlap with host work while GPU commands still share the physical card. Four independent requests can
 be active, but they compete for compute, memory bandwidth and cache capacity.
 Software-Vulkan parity validates computation, not AMD hardware speed.
 

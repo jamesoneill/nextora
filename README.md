@@ -189,8 +189,11 @@ validation.
 
 Start with **one active request** and measure your workload. More request slots
 consume more state memory and share the same compute resources. Extra requests
-wait in the bounded queue; a full queue returns HTTP 429. This is not continuous
-batching or a four-times speed guarantee. See the
+wait in the bounded queue. A full queue returns HTTP 429. For Qwen3 and
+Qwen3 MoE on CPU, try `--parallel 4 --continuous-batching` and measure
+[interactive latency during long prompts](docs/MIXED-BENCHMARK.md).
+[64-token CPU KV pages](docs/HOST-CACHE-AND-REPLAY.md) are a separate option.
+See the
 [native API and admission guide](docs/NATIVE-ENGINE.md) for supported parameters,
 authentication, context limits and client behavior.
 
