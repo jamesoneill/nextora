@@ -595,3 +595,101 @@ fn software_vulkan_q3_k_matches_cpu_with_base_and_fast_shader_variants() {
 
 #[path = "attention_gpu_tests.rs"]
 mod attention_gpu_tests;
+
+#[test]
+#[ignore = "requires explicit Vulkan execution"]
+fn software_vulkan_pipelined_expert_batch() -> anyhow::Result<()> {
+    use super::context::Commands;
+    use ash::vk;
+    assert_eq!(std::env::var("NEXTORA_VULKAN_TEST").as_deref(), Ok("1"));
+    let mut opts = options(64 * 1024 * 1024);
+    opts.host_memory_budget_bytes = 64 * 1024 * 1024;
+    let mut executor = GpuMatvecExecutor::new(opts)?;
+    let device = executor.device();
+    let initial = (device.reserved(), device.host_reserved(), device.available_allocation_slots());
+    // Both matrices end on a half word. Window two contains the tail of
+    // the first and head of the second. Window three reuses the first slot.
+    let a = matrix_file(QuantType::F16, 4097, 1025, 7);
+    let b = matrix_file(QuantType::F16, 4097, 1025, 23);
+    let first = Gguf::open(&a.0)?;
+    let second = Gguf::open(&b.0)?;
+    let matrices = [first.tensor("matrix")?, second.tensor("matrix")?];
+    let keys = matrices.map(|m| m.cache_key());
+    let length = matrices[0].bytes().len();
+    let padded = length.next_multiple_of(4);
+    assert_eq!(padded - length, 2);
+
+    executor.pipelined_upload = false;
+    let before = device.submissions.load(Ordering::Relaxed);
+    let transient = executor.prepare_batch(&matrices, false)?;
+    assert!(transient.iter().all(Option::is_some));
+    drop(transient);
+    assert_eq!(device.submissions.load(Ordering::Relaxed) - before, 2);
+    assert_eq!(executor.stats()["pipelined_host_staging_batches"], 0);
+    assert_eq!((device.reserved(), device.host_reserved(), device.available_allocation_slots()), initial);
+
+    executor.pipelined_upload = true;
+    let mut calls = 0;
+    let failed = executor.prepare_batch_with_host_work(&matrices, true, |ready, inflight| {
+        assert!(inflight && ready.iter().all(Option::is_some));
+        assert!(executor.cache_recencies().is_empty());
+        calls += 1;
+        anyhow::bail!("injected host failure")
+    });
+    assert!(failed.is_err());
+    assert_eq!(calls, 1);
+    assert!(executor.cache_recencies().is_empty());
+    assert_eq!((device.reserved(), device.host_reserved(), device.available_allocation_slots()), initial);
+
+    let before = device.submissions.load(Ordering::Relaxed);
+    let uploaded = executor.prepare_batch_with_host_work(&matrices, true, |ready, inflight| {
+        assert!(inflight && ready.iter().all(Option::is_some));
+        assert!(executor.cache_recencies().is_empty());
+        calls += 1;
+        Ok(())
+    })?;
+    assert_eq!(calls, 2);
+    assert_eq!(device.submissions.load(Ordering::Relaxed) - before, 3);
+    let stats = executor.stats();
+    assert_eq!(stats["pipelined_host_staging_batches"], 1);
+    assert_eq!(stats["pipelined_host_staging_windows"], 3);
+    assert_eq!(stats["transfer_compute_overlap"], false);
+    assert_eq!(device.host_reserved(), initial.1);
+    assert!(device.reserved() <= device.budget);
+    assert!(device.host_reserved() <= device.host_budget());
+
+    for (i, matrix) in matrices.iter().enumerate() {
+        let buffer = uploaded[i].as_ref().unwrap();
+        let cached = executor.cached_weight(keys[i], false)?.unwrap();
+        assert!(Arc::ptr_eq(buffer, &cached));
+        let readback = device.host(padded)?;
+        let mut command = Commands::new(Arc::clone(&device), 1)?;
+        command.begin()?;
+        // SAFETY: copy only the allocated aligned range, wait for all prior
+        // same-queue transfer writes, and fence before accessing the mapping.
+        unsafe {
+            device.raw.cmd_pipeline_barrier(
+                command.raw, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                &[], &[],
+            );
+            device.raw.cmd_copy_buffer(
+                command.raw, buffer.raw, readback.raw,
+                &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: padded as u64 }],
+            );
+        }
+        command.transfer_to_host();
+        command.submit()?;
+        let mut actual = vec![0xff; padded];
+        readback.read(0, &mut actual)?;
+        assert!(&actual[..length] == matrix.bytes());
+        assert_eq!(&actual[length..], &[0u8; 2]);
+    }
+    drop(uploaded);
+    drop(executor);
+    assert_eq!((device.reserved(), device.host_reserved(), device.available_allocation_slots()), initial);
+    Ok(())
+}

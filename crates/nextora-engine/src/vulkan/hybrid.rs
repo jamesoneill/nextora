@@ -19,6 +19,7 @@ use std::{
 mod deferred;
 pub(crate) use deferred::PreparedBatch;
 mod prefill;
+mod staging;
 
 #[derive(Debug)]
 struct Cached {
@@ -39,6 +40,8 @@ struct Counters {
     cpu_budget: u64,
     pin_skips: u64,
     batch_uploads: u64,
+    pipelined_batches: u64,
+    pipelined_windows: u64,
     transient_uploads: u64,
     prefill_replacements: u64,
     moe_calls: u64,
@@ -108,6 +111,7 @@ pub struct GpuMatvecExecutor {
     device: Arc<Device>,
     state: Mutex<State>,
     next_kv_growth: Arc<AtomicU64>,
+    pub(super) pipelined_upload: bool,
 }
 
 /// Only the incremental peak of the next GPU KV migration belongs here.
@@ -246,6 +250,9 @@ impl GpuMatvecExecutor {
             device: Device::new(&options)?,
             state: Mutex::new(State::default()),
             next_kv_growth: Arc::new(AtomicU64::new(0)),
+            pipelined_upload: staging::enabled(
+                std::env::var("NEXTORA_MOE_PIPELINED_UPLOAD").ok().as_deref(),
+            ),
         })
     }
     pub(super) fn reserve_kv_growth(&self, bytes: u64) -> Result<KvGrowthLease> {
@@ -403,7 +410,7 @@ impl GpuMatvecExecutor {
         // Reserve the transfer scratch before admitting weights so temporary
         // staging cannot violate the same owned-allocation budget.
         let mut staging_bytes = bytes.min(16 * 1024 * 1024).next_multiple_of(4).max(4);
-        let staging = loop {
+        let (staging, alternate) = loop {
             if self
                 .device
                 .reserved()
@@ -424,8 +431,15 @@ impl GpuMatvecExecutor {
                 host_work(&result, false)?;
                 return Ok(result);
             }
+            if self.pipelined_upload {
+                if let Some([first, second]) =
+                    staging::pair(&self.device, bytes, staging_bytes, misses.len())?
+                {
+                    break (first, Some(second));
+                }
+            }
             match self.device.host(staging_bytes) {
-                Ok(buffer) => break buffer,
+                Ok(buffer) => break (buffer, None),
                 Err(error) if error.downcast_ref::<BudgetExceeded>().is_some() => {
                     if may_evict && state.evict_one() {
                         continue;
@@ -479,53 +493,62 @@ impl GpuMatvecExecutor {
         for (i, buffer) in &pending {
             result[*i] = Some(Arc::clone(buffer));
         }
-        let mut commands = Commands::new(Arc::clone(&self.device), 1)?;
-        commands.begin()?;
-        let mut used = 0usize;
-        let mut copied_total = 0usize;
-        for (index, destination) in &pending {
-            let data = tensors[*index].bytes();
-            let mut offset = 0usize;
-            while offset < data.len() {
-                if used == staging_bytes {
-                    commands.transfer_to_compute();
-                    commands.submit()?;
-                    commands.begin()?;
-                    used = 0;
-                }
-                let count = (data.len() - offset).min(staging_bytes - used);
-                let padded = count.next_multiple_of(4);
-                staging.write(used, &data[offset..offset + count])?;
-                if padded > count {
-                    staging.write(used + count, &[0u8; 3][..padded - count])?;
-                }
-                unsafe {
-                    self.device.raw.cmd_copy_buffer(
-                        commands.raw,
-                        staging.raw,
-                        destination.raw,
-                        &[vk::BufferCopy {
-                            src_offset: used as u64,
-                            dst_offset: offset as u64,
-                            size: padded as u64,
-                        }],
-                    )
-                };
-                offset += count;
-                used += padded;
-                copied_total += count;
-            }
-        }
-        // Release shared cache state before CPU fallback, preventing lengthy
-        // host computation from serialising all other inference requests.
-        // A buffer held in pending/result is safe against cache eviction.
-        drop(state);
-        if used > 0 {
-            commands.transfer_to_compute();
-            commands.submit_with_host_work(|| host_work(&result, true))?;
+        let (copied_total, windows) = if let Some(second) = &alternate {
+            // All cache hits and pending allocations are leased. Concurrent
+            // readers can proceed while staging and joining the copy fences.
+            drop(state);
+            let slots = [Arc::clone(&staging), Arc::clone(second)];
+            staging::upload(&self.device, &slots, tensors, &pending, || host_work(&result, true))?
         } else {
-            host_work(&result, false)?;
-        }
+            let mut commands = Commands::new(Arc::clone(&self.device), 1)?;
+            commands.begin()?;
+            let mut used = 0usize;
+            let mut copied_total = 0usize;
+            for (index, destination) in &pending {
+                let data = tensors[*index].bytes();
+                let mut offset = 0usize;
+                while offset < data.len() {
+                    if used == staging_bytes {
+                        commands.transfer_to_compute();
+                        commands.submit()?;
+                        commands.begin()?;
+                        used = 0;
+                    }
+                    let count = (data.len() - offset).min(staging_bytes - used);
+                    let padded = count.next_multiple_of(4);
+                    staging.write(used, &data[offset..offset + count])?;
+                    if padded > count {
+                        staging.write(used + count, &[0u8; 3][..padded - count])?;
+                    }
+                    unsafe {
+                        self.device.raw.cmd_copy_buffer(
+                            commands.raw,
+                            staging.raw,
+                            destination.raw,
+                            &[vk::BufferCopy {
+                                src_offset: used as u64,
+                                dst_offset: offset as u64,
+                                size: padded as u64,
+                            }],
+                        )
+                    };
+                    offset += count;
+                    used += padded;
+                    copied_total += count;
+                }
+            }
+            // Release shared cache state before CPU fallback, preventing lengthy
+            // host computation from serialising all other inference requests.
+            // A buffer held in pending/result is safe against cache eviction.
+            drop(state);
+            if used > 0 {
+                commands.transfer_to_compute();
+                commands.submit_with_host_work(|| host_work(&result, true))?;
+            } else {
+                host_work(&result, false)?;
+            }
+            (copied_total, 0)
+        };
         let mut state = self
             .state
             .lock()
@@ -534,6 +557,10 @@ impl GpuMatvecExecutor {
             .uploads
             .fetch_add(copied_total as u64, Ordering::Relaxed);
         state.counts.batch_uploads += 1;
+        if windows > 1 {
+            state.counts.pipelined_batches += 1;
+            state.counts.pipelined_windows += windows;
+        }
         // Admission only. Misses can still execute transiently above the soft ceiling.
         let retain_prefill = cache_free_prefill && self.prompt_room();
         for (i, buffer) in pending {
@@ -579,6 +606,9 @@ impl GpuMatvecExecutor {
                 report["dense_pin_skips"] = json!(s.counts.pin_skips);
                 report["synchronous_projection_transfers"] = json!(true);
                 report["batched_expert_upload_calls"] = json!(s.counts.batch_uploads);
+                report["pipelined_host_staging_requested"] = json!(self.pipelined_upload);
+                report["pipelined_host_staging_batches"] = json!(s.counts.pipelined_batches);
+                report["pipelined_host_staging_windows"] = json!(s.counts.pipelined_windows);
                 report["transient_prefill_tensor_uploads"] = json!(s.counts.transient_uploads);
                 report["prefill_cache_replacements"] = json!(s.counts.prefill_replacements);
                 report["transfer_compute_overlap"] = json!(false);
