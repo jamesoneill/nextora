@@ -168,6 +168,7 @@ pub(crate) fn plan_host_cache(source: &Gguf, context: usize, slots: usize, host_
     let mut lazy = 0u64;
     let mut dense = 0u64;
     let mut kv_per_token = 0u64;
+    let mut kv_layers = 0u64;
     let mut index_per_token = 0u64;
     let mut recurrent_layers = 0u64;
     let mut paired_projection_rows = 0u64;
@@ -202,6 +203,10 @@ pub(crate) fn plan_host_cache(source: &Gguf, context: usize, slots: usize, host_
         // MTP prediction blocks are not executed by native text generation.
         if main_layers.zip(layer_number).is_some_and(|(main, layer)| layer >= main) { continue; }
         if matches!(kind, Some("attn_k.weight" | "attn_v.weight")) {
+            // One per-layer table owns both the K and V rows.
+            if kind == Some("attn_k.weight") {
+                kv_layers += 1;
+            }
             ensure!(
                 t.dims.len() == 2 && t.dims[1] > 0,
                 "{name}: invalid KV projection dimensions"
@@ -285,10 +290,21 @@ pub(crate) fn plan_host_cache(source: &Gguf, context: usize, slots: usize, host_
         ensure!(host_state, "Inkling currently requires CPU sequence state");
         crate::inkling::Geometry::parse(source, context)?.state_reserve_bytes()? as u128
     } else if host_state {
-        let attention = (kv_per_token as u128)
-            .checked_add(index_per_token as u128)
+        // Fixed pages never grow or move their payloads. The final page is
+        // clipped to context, and the full table has one Vec header per page.
+        // Retain the existing growth allowance for contiguous buffers.
+        let kv = if host_kv_format.paged() {
+            let pages = context.div_ceil(crate::host_kv::PAGE_TOKENS);
+            let table = product(&[kv_layers as u128, pages as u128, std::mem::size_of::<Vec<u8>>() as u128])?;
+            product(&[kv_per_token as u128, context as u128])?
+                .checked_add(table).context("paged KV reserve overflow")?
+        } else {
+            product(&[kv_per_token as u128, context as u128, 2])?
+        };
+        let attention = kv
+            .checked_add(product(&[index_per_token as u128, context as u128, 2])?)
             .context("attention reserve overflow")?;
-        product(&[attention, context as u128, 2])?
+        attention
             .checked_add(product(&[recurrent_per_layer, recurrent_layers as u128])?)
             .and_then(|n| n.checked_add(paired_projection_rows as u128 * 4))
             .and_then(|n| n.checked_add(64 * 1024 * 1024))
@@ -520,6 +536,29 @@ mod tests {
             KvPrecision::F32, KvPlacement::Gpu, None, Format::Q3, 0, 0).is_err());
         assert!(plan_host_cache(&g, 4096, 1, true, Some(0), 0, 8*GIB,
             KvPrecision::F32, KvPlacement::Gpu, None, Format::F32, 1024, 0).is_err());
+    }
+
+    #[test]
+    fn paged_kv_reserves_payload_and_table_for_every_layer_and_slot() {
+        use crate::host_kv::{Format, PAGE_TOKENS};
+        let mut g = source("qwen3moe");
+        let mut dense = 0;
+        for layer in 0..2 {
+            for kind in ["k", "v"] {
+                dense += tensor(&mut g, &format!("blk.{layer}.attn_{kind}.weight"), &[256, 512], QuantType::F32);
+            }
+        }
+        for context in [1, PAGE_TOKENS, PAGE_TOKENS + 1, 4096] {
+            for format in [Format::PagedF32, Format::PagedQ8, Format::PagedQ4, Format::PagedQ3] {
+                let plan = |available| plan_host_cache(&g, context, 4, true, Some(0), 0, available,
+                    KvPrecision::F32, KvPlacement::Gpu, None, format, 0, 0);
+                let table = std::mem::size_of::<Vec<u8>>() * context.div_ceil(PAGE_TOKENS);
+                let payload = 2 * format.row_bytes(512).unwrap() * context;
+                let reserve = (64 * MIB + 2 * (payload + table) as u64) * 4;
+                assert_eq!(plan(dense + reserve).unwrap().state_reserve_bytes, reserve);
+                assert!(plan(dense + reserve - 1).is_err());
+            }
+        }
     }
 
     #[test]

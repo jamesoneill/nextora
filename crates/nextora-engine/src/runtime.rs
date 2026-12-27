@@ -428,7 +428,7 @@ impl RuntimeModel {
         progress: impl Fn(LoadStep),
     ) -> Result<Self> {
         ensure!(host_kv == crate::host_kv::Format::F32 || options.selected()? == Backend::Cpu,
-            "--host-kv q8/q4/q3 requires explicit --backend cpu");
+            "non-default --host-kv requires explicit --backend cpu");
         // Reject invalid GGUF and unsupported tokenizer metadata before probing
         // drivers or allocating any Vulkan resources. This also prevents an
         // unnecessary hardware probe on CPU-only hosts with an invalid model.

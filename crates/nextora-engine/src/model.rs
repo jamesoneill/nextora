@@ -245,7 +245,8 @@ impl Scratch {
 }
 
 /// Independent dense or packed KV cache plus scratch for one request. No KV or scratch is
-/// shared with another sequence. Reset retains allocations for the next request.
+/// shared with another sequence. Reset releases paged KV payloads and retains
+/// the table and ordinary contiguous buffers for the next request.
 #[derive(Debug)]
 pub struct Sequence {
     owner: Arc<()>,
@@ -985,7 +986,7 @@ impl Model {
             layers: (0..self.config.block_count)
                 .map(|_| Kv {
                     packed: (format != crate::host_kv::Format::F32)
-                        .then(|| crate::host_kv::Cache::new(format)),
+                        .then(|| crate::host_kv::Cache::new(format, self.context())),
                     ..Kv::default()
                 })
                 .collect(),
@@ -1555,6 +1556,39 @@ mod tests {
                 let mut output = Step::default();
                 for token in prompt { model.step_into(&mut state, token, &mut output).unwrap(); }
                 assert_eq!(output.logits, expected.logits);
+            }
+        }
+    }
+
+    #[test]
+    fn paged_prefill_and_speculative_rewind_match_flat_logits() {
+        use crate::host_kv::{Format, PAGE_TOKENS};
+        let prompt: Vec<u32> = (0..PAGE_TOKENS + 2).map(|i| ((17 * i + 3) % 100) as u32).collect();
+        for moe in [false, true] {
+            let model = loaded(moe, prompt.len());
+            for (flat, paged) in [
+                (Format::F32, Format::PagedF32),
+                (Format::Q8, Format::PagedQ8),
+                (Format::Q4, Format::PagedQ4),
+                (Format::Q3, Format::PagedQ3),
+            ] {
+                let mut state = model.sequence_with_format(paged);
+                let mut baseline = model.sequence_with_format(flat);
+                let expected = model.prefill(&mut baseline, &prompt).unwrap();
+                let observed = model.prefill(&mut state, &prompt).unwrap();
+                assert_eq!(observed.logits, expected.logits);
+                assert_eq!(observed.hidden, expected.hidden);
+                assert!(model.step(&mut state, 1).is_err());
+                model.rewind_speculative(&mut state, PAGE_TOKENS - 1).unwrap();
+                let replacement = [12, 13, 14];
+                baseline.reset();
+                model.prefill(&mut baseline, &prompt[..PAGE_TOKENS - 1]).unwrap();
+                let revised = model.prefill(&mut baseline, &replacement).unwrap();
+                assert_eq!(model.prefill(&mut state, &replacement).unwrap().logits, revised.logits);
+                state.reset();
+                baseline.reset();
+                assert_eq!(model.step(&mut state, 99).unwrap().logits,
+                    model.step(&mut baseline, 99).unwrap().logits);
             }
         }
     }
