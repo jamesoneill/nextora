@@ -168,6 +168,7 @@ pub(crate) fn plan_host_cache(source: &Gguf, context: usize, slots: usize, host_
     let mut lazy = 0u64;
     let mut dense = 0u64;
     let mut kv_per_token = 0u64;
+    let mut largest_host_row = 0u64;
     let mut kv_layers = 0u64;
     let mut index_per_token = 0u64;
     let mut recurrent_layers = 0u64;
@@ -216,8 +217,10 @@ pub(crate) fn plan_host_cache(source: &Gguf, context: usize, slots: usize, host_
                 ram_kv_per_token = ram_kv_per_token.checked_add(bytes).context("RAM KV width overflow")?;
                 largest_ram_row = bytes.max(largest_ram_row);
             }
+            let row = u64::try_from(host_kv_format.row_bytes(usize::try_from(t.dims[1])?)?)?;
+            largest_host_row = largest_host_row.max(row);
             kv_per_token = kv_per_token
-                .checked_add(u64::try_from(host_kv_format.row_bytes(usize::try_from(t.dims[1])?)?)?)
+                .checked_add(row)
                 .context("KV total overflow")?;
         }
         if kind == Some("indexer.k_proj.weight") {
@@ -290,14 +293,19 @@ pub(crate) fn plan_host_cache(source: &Gguf, context: usize, slots: usize, host_
         ensure!(host_state, "Inkling currently requires CPU sequence state");
         crate::inkling::Geometry::parse(source, context)?.state_reserve_bytes()? as u128
     } else if host_state {
-        // Fixed pages never grow or move their payloads. The final page is
-        // clipped to context, and the full table has one Vec header per page.
-        // Retain the existing growth allowance for contiguous buffers.
+        // Price every slot as independent, including its table and reference
+        // counters. Even simultaneous forks detaching the same page can hold
+        // an old and new tail briefly, at most one layer at a time per slot.
         let kv = if host_kv_format.paged() {
-            let pages = context.div_ceil(crate::host_kv::PAGE_TOKENS);
-            let table = product(&[kv_layers as u128, pages as u128, std::mem::size_of::<Vec<u8>>() as u128])?;
+            use crate::host_kv::{PAGE_OVERHEAD, PAGE_TOKENS};
+            let pages = context.div_ceil(PAGE_TOKENS);
+            let table = product(&[kv_layers as u128, pages as u128, PAGE_OVERHEAD as u128])?;
+            let detach = if slots > 1 && context > PAGE_TOKENS {
+                product(&[2, largest_host_row as u128, PAGE_TOKENS as u128])?
+                    .checked_add(PAGE_OVERHEAD as u128).context("paged KV copy reserve overflow")?
+            } else { 0 };
             product(&[kv_per_token as u128, context as u128])?
-                .checked_add(table).context("paged KV reserve overflow")?
+                .checked_add(table).and_then(|n| n.checked_add(detach)).context("paged KV reserve overflow")?
         } else {
             product(&[kv_per_token as u128, context as u128, 2])?
         };
@@ -552,9 +560,13 @@ mod tests {
             for format in [Format::PagedF32, Format::PagedQ8, Format::PagedQ4, Format::PagedQ3] {
                 let plan = |available| plan_host_cache(&g, context, 4, true, Some(0), 0, available,
                     KvPrecision::F32, KvPlacement::Gpu, None, format, 0, 0);
-                let table = std::mem::size_of::<Vec<u8>>() * context.div_ceil(PAGE_TOKENS);
+                let overhead = crate::host_kv::PAGE_OVERHEAD;
+                let table = overhead * context.div_ceil(PAGE_TOKENS);
                 let payload = 2 * format.row_bytes(512).unwrap() * context;
-                let reserve = (64 * MIB + 2 * (payload + table) as u64) * 4;
+                let detach = if context > PAGE_TOKENS {
+                    2 * format.row_bytes(512).unwrap() * PAGE_TOKENS + overhead
+                } else { 0 };
+                let reserve = (64 * MIB + (2 * (payload + table) + detach) as u64) * 4;
                 assert_eq!(plan(dense + reserve).unwrap().state_reserve_bytes, reserve);
                 assert!(plan(dense + reserve - 1).is_err());
             }

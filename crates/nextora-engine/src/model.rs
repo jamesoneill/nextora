@@ -247,9 +247,9 @@ impl Scratch {
     }
 }
 
-/// Independent dense or packed KV cache plus scratch for one request. No KV or scratch is
-/// shared with another sequence. Reset releases paged KV payloads and retains
-/// the table and ordinary contiguous buffers for the next request.
+/// Scratch and writable KV are private to one request. A paged sequence can
+/// reference immutable full pages from the same loaded model. Reset releases
+/// those references and retains the table and ordinary contiguous buffers.
 #[derive(Debug)]
 pub struct Sequence {
     owner: Arc<()>,
@@ -276,6 +276,25 @@ impl Sequence {
         if let Some(state) = &mut self.qwen38 {
             state.reset();
         }
+    }
+
+    pub(crate) fn fork_paged_from(&mut self, source: &Self, position: usize) -> Result<()> {
+        ensure!(Arc::ptr_eq(&self.owner, &source.owner), "cannot share pages across loaded models");
+        ensure!(self.position == 0 && position <= source.position
+            && !self.layers.is_empty() && self.layers.len() == source.layers.len()
+            && self.qwen35.is_none() && self.qwen38.is_none()
+            && self.inkling.is_none() && self.olmicro.is_none(),
+            "invalid destination or prefix for paged KV");
+        let result = self.layers.iter_mut().zip(&source.layers).try_for_each(|(dst, src)| {
+            dst.packed.as_mut().context("destination has no paged KV")?
+                .fork_pages(src.packed.as_ref().context("source has no paged KV")?, position)
+        });
+        if let Err(error) = result {
+            self.rewind(0);
+            return Err(error);
+        }
+        self.position = position;
+        Ok(())
     }
 
     pub(crate) fn qwen35_state(&self) -> Option<&Qwen35State> {
@@ -1580,6 +1599,36 @@ mod tests {
                 for token in prompt { model.step_into(&mut state, token, &mut output).unwrap(); }
                 assert_eq!(output.logits, expected.logits);
             }
+        }
+    }
+
+    #[test]
+    fn paged_forks_reject_other_models_and_match_cold_logits_after_edits() {
+        use crate::host_kv::{Format, PAGE_TOKENS};
+        let context = PAGE_TOKENS + 4;
+        let mut prompt = vec![3; PAGE_TOKENS + 2];
+        prompt[PAGE_TOKENS - 1] = 18;
+        for moe in [false, true] {
+            let model = loaded(moe, context);
+            let mut source = model.sequence_with_format(Format::PagedQ4);
+            let mut fork = model.sequence_with_format(Format::PagedQ4);
+            model.prefill(&mut source, &prompt).unwrap();
+            let mut other = loaded(moe, context).sequence_with_format(Format::PagedQ4);
+            assert!(other.fork_paged_from(&source, PAGE_TOKENS).is_err());
+            assert!(fork.fork_paged_from(&source, PAGE_TOKENS - 1).is_err());
+            assert_eq!(fork.position(), 0);
+            fork.fork_paged_from(&source, PAGE_TOKENS).unwrap();
+            let mut cold = model.sequence_with_format(Format::PagedQ4);
+            model.prefill(&mut cold, &prompt[..PAGE_TOKENS]).unwrap();
+            assert_eq!(model.step(&mut fork, 22).unwrap().logits, model.step(&mut cold, 22).unwrap().logits);
+            model.rewind_speculative(&mut fork, PAGE_TOKENS - 1).unwrap();
+            cold.reset();
+            model.prefill(&mut cold, &prompt[..PAGE_TOKENS - 1]).unwrap();
+            assert_eq!(model.step(&mut fork, 42).unwrap().logits, model.step(&mut cold, 42).unwrap().logits);
+            fork.reset();
+            cold.reset();
+            model.prefill(&mut cold, &prompt).unwrap();
+            assert_eq!(model.step(&mut source, 24).unwrap().logits, model.step(&mut cold, 24).unwrap().logits);
         }
     }
 

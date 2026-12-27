@@ -7,6 +7,7 @@ import http.client
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import secrets
 import sys
@@ -193,7 +194,7 @@ def fingerprint(paths, reported):
         return None, []
     def comparable(path):
         # Rust canonical paths on Windows can include the extended drive prefix.
-        return str(path).removeprefix("\\\\?\\") if sys.platform == "win32" else str(path)
+        return os.path.normcase(str(path).removeprefix("\\\\?\\")) if sys.platform == "win32" else str(path)
     require([comparable(p) for p in paths] == [comparable(s) for s in reported], "supply every GGUF path exactly as loaded, in shard order")
     initial = [p.stat() for p in paths]
     digests = []
@@ -264,10 +265,39 @@ def run(args, fixture_key=None):
             "output_sha256": hashlib.sha256(json.dumps([r[0] for _, r in checks], sort_keys=True).encode()).hexdigest()}
 
 
+def probe_prefix(client):
+    """Fork an edited prompt in a matching namespace, then compare cold answers."""
+    salt = secrets.token_hex(16)
+    def ask(edited, namespace):
+        messages = [chats.coding_prompt(24, 0, edited)]
+        data = {"model": client.args.model, "messages": messages, "temperature": 0,
+                "max_tokens": 4, "chat_template_kwargs": {"enable_thinking": False}}
+        if namespace is not None:
+            data["cache_salt"] = namespace
+        started, done, failed, active, queued = counters(client)
+        require(active == queued == 0, "expected an idle server for prefix probe")
+        reply = client.request("/v1/chat/completions", data)
+        wait_for(client, (started + 1, done + 1, failed, 0, 0))
+        usage, timings = reply["usage"], reply["timings"]
+        cached = count(usage["prompt_tokens_details"]["cached_tokens"])
+        shared = count(timings["shared_page_tokens"])
+        require(cached == count(timings["cached_prompt_tokens"]) == shared
+                and shared < count(usage["prompt_tokens"]), "inconsistent page counters")
+        return shared, (reply["choices"], usage["completion_tokens"])
+
+    require(ask(False, salt)[0] == 0, "unexpected initial reuse")
+    shared, output = ask(True, salt)
+    require(shared >= 64 and shared % 64 == 0, "missing full-page reuse after edit")
+    for namespace in (secrets.token_hex(16), None, None):
+        reuse, cold = ask(True, namespace)
+        require(reuse == 0 and cold == output, "page isolation or cold replay failed")
+    return shared
+
+
 def smoke(args):
     validation = helper("validate-native-api.py")
     with tempfile.TemporaryDirectory() as td:
-        model = Path(td) / "mixed.gguf"
+        model = Path(td).resolve() / "mixed.gguf"
         validation.fixtures.fixture_copy(validation.ROOT / "tests/fixtures/tiny-qwen3moe.gguf", model, False)
         validation.add_template(model)
         flags = ["--cpu"]
@@ -283,6 +313,9 @@ def smoke(args):
                             and s["continuous_batching"] is True and s["single_retries"] == 0
                             for s in report["samples"]),
                         "missing native timings, disabled scheduler or failed batch")
+                client = chats.Client(args)
+                client.headers["Authorization"] = "Bearer " + validation.KEY
+                report["verified_shared_page_tokens"] = probe_prefix(client)
             report["synthetic_fixture"] = True
             return report
 

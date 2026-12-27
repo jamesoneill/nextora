@@ -7,9 +7,13 @@ use crate::math;
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 const BLOCK: usize = 32;
 pub(crate) const PAGE_TOKENS: usize = 64;
+// Table handle, byte-vector header and the strong and weak reference counters.
+pub(crate) const PAGE_OVERHEAD: usize = std::mem::size_of::<Arc<Vec<u8>>>()
+    + std::mem::size_of::<Vec<u8>>() + 2 * std::mem::size_of::<usize>();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -167,24 +171,30 @@ impl Format {
     }
 }
 
-/// One table per layer and sequence. Only the local tail is writable.
-/// No page is shared across requests or retained after a sequence reset.
+/// Tables belong to one sequence. Only full pages can acquire more owners.
+/// A rewind inside a shared page changes the logical length until the next
+/// append, which obtains exclusive storage before touching any bytes.
 #[derive(Debug)]
 enum History {
     Flat(Vec<u8>),
-    Pages(Vec<Vec<u8>>),
+    Pages(Vec<Arc<Vec<u8>>>),
 }
 
 impl History {
-    fn blocks(&self) -> &[Vec<u8>] {
-        match self {
-            Self::Flat(bytes) => std::slice::from_ref(bytes),
-            Self::Pages(pages) => pages,
-        }
+    #[cfg(test)]
+    fn blocks(&self) -> &[Arc<Vec<u8>>] {
+        let Self::Pages(pages) = self else { panic!("expected paged history") };
+        pages
     }
 
-    fn pairs(&self, stride: usize) -> impl Iterator<Item = &[u8]> {
-        self.blocks().iter().flat_map(move |page| page.chunks_exact(stride))
+    fn pairs(&self, stride: usize, tokens: usize) -> impl Iterator<Item = &[u8]> {
+        let (flat, pages): (&[u8], &[Arc<Vec<u8>>]) = match self {
+            Self::Flat(bytes) => (bytes, &[]),
+            Self::Pages(pages) => (&[], pages),
+        };
+        flat.chunks_exact(stride)
+            .chain(pages.iter().flat_map(move |page| page.chunks_exact(stride)))
+            .take(tokens)
     }
 
     fn truncate(&mut self, tokens: usize, stride: usize) {
@@ -192,7 +202,7 @@ impl History {
             Self::Flat(bytes) => bytes.truncate(tokens * stride),
             Self::Pages(pages) => {
                 pages.truncate(tokens.div_ceil(PAGE_TOKENS));
-                if let Some(tail) = pages.last_mut() {
+                if let Some(tail) = pages.last_mut().and_then(Arc::get_mut) {
                     tail.truncate(((tokens - 1) % PAGE_TOKENS + 1) * stride);
                 }
             }
@@ -226,6 +236,23 @@ impl Cache {
         bytes
     }
 
+    /// Called with an empty destination after the server matches the token
+    /// prefix and the sequence verifies that both owners are the same model.
+    pub(crate) fn fork_pages(&mut self, source: &Self, tokens: usize) -> Result<()> {
+        ensure!(self.tokens == 0 && self.context == source.context && self.format == source.format
+            && tokens != 0 && tokens % PAGE_TOKENS == 0 && tokens <= source.tokens,
+            "incompatible host KV page prefix");
+        let (History::Pages(dst), History::Pages(src)) = (&mut self.history, &source.history)
+            else { anyhow::bail!("page sharing requires paged host KV") };
+        dst.try_reserve_exact(self.context.div_ceil(PAGE_TOKENS))
+            .context("reserve shared host KV page table")?;
+        dst.extend_from_slice(&src[..tokens / PAGE_TOKENS]);
+        self.row = source.row;
+        self.width = source.width;
+        self.tokens = tokens;
+        Ok(())
+    }
+
     pub(crate) fn append(&mut self, keys: &[f32], values: &[f32]) -> Result<()> {
         ensure!(self.format != Format::F32, "F32 uses the ordinary host cache");
         ensure!(self.tokens < self.context, "host KV context full");
@@ -241,19 +268,31 @@ impl Cache {
                 bytes
             }
             History::Pages(pages) => {
-                if self.tokens % PAGE_TOKENS == 0 {
-                    // Allocate table entries once, payload only as occupied.
+                let used = self.tokens % PAGE_TOKENS;
+                let allocate = || -> Result<Vec<u8>> {
+                    let count = (self.context - (self.tokens - used)).min(PAGE_TOKENS);
+                    let size = count.checked_mul(stride).context("host KV page size overflow")?;
+                    let mut page = Vec::new();
+                    page.try_reserve_exact(size).context("reserve host KV page")?;
+                    Ok(page)
+                };
+                if used == 0 {
                     if pages.is_empty() {
                         pages.try_reserve_exact(self.context.div_ceil(PAGE_TOKENS))
                             .context("reserve host KV page table")?;
                     }
-                    let count = (self.context - self.tokens).min(PAGE_TOKENS);
-                    let size = count.checked_mul(stride).context("host KV page size overflow")?;
-                    let mut page = Vec::new();
-                    page.try_reserve_exact(size).context("reserve host KV page")?;
-                    pages.push(page);
+                    pages.push(Arc::new(allocate()?));
                 }
-                pages.last_mut().context("missing host KV tail page")?
+                let tail = pages.last_mut().context("missing host KV tail page")?;
+                if Arc::get_mut(tail).is_none() {
+                    let mut private = allocate()?;
+                    private.extend_from_slice(&tail[..used * stride]);
+                    *tail = Arc::new(private);
+                }
+                let bytes = Arc::get_mut(tail).context("host KV tail still shared")?;
+                // Other owners might have dropped since the logical rewind.
+                bytes.truncate(used * stride);
+                bytes
             }
         };
         let base = bytes.len();
@@ -295,14 +334,14 @@ impl Cache {
         let group = query_heads / kv_heads;
         for (head, (q, dst)) in query.chunks_exact(head_dim).zip(out.chunks_exact_mut(head_dim)).enumerate() {
             let start = (head / group) * head_dim;
-            for (score, pair) in scores.iter_mut().zip(self.history.pairs(2 * self.row)) {
+            for (score, pair) in scores.iter_mut().zip(self.history.pairs(2 * self.row, tokens)) {
                 let mut dot = 0.0f32;
                 self.format.visit(&pair[..self.row], start, head_dim, |j, key| dot += q[j] * key);
                 *score = dot * scale;
             }
             math::softmax_in_place(scores)?;
             dst.fill(0.0);
-            for (&weight, pair) in scores.iter().zip(self.history.pairs(2 * self.row)) {
+            for (&weight, pair) in scores.iter().zip(self.history.pairs(2 * self.row, tokens)) {
                 self.format.visit(&pair[self.row..], start, head_dim, |j, value| dst[j] += weight * value);
             }
         }
@@ -429,11 +468,44 @@ mod tests {
                 cache.append(&[0.; 35], &[0.; 35]).unwrap();
             }
             assert_eq!(cache.history.blocks()[0].as_ptr(), first);
-            let pairs: Vec<_> = cache.history.pairs(stride).collect();
+            let pairs: Vec<_> = cache.history.pairs(stride, cache.tokens).collect();
             assert_eq!(pairs.len(), PAGE_TOKENS + 1);
             assert!(pairs[PAGE_TOKENS - 1..].iter().all(|pair| pair.iter().all(|b| *b == 0)));
             cache.truncate(0);
             assert!(cache.history.blocks().is_empty());
+        }
+    }
+
+    #[test]
+    fn paged_forks_share_only_full_pages_and_rewind_privately() {
+        for format in [Format::PagedF32, Format::PagedQ8, Format::PagedQ4, Format::PagedQ3] {
+            let limit = PAGE_TOKENS * 2 + 1;
+            let mut donor = Cache::new(format, limit);
+            for i in 0..limit {
+                donor.append(&[i as f32], &[7.]).unwrap();
+            }
+            let mut fork = Cache::new(format, limit);
+            assert!(fork.fork_pages(&donor, PAGE_TOKENS + 1).is_err());
+            fork.fork_pages(&donor, 2 * PAGE_TOKENS).unwrap();
+            assert_eq!(fork.history.blocks().len(), 2);
+            for (a, b) in fork.history.blocks().iter().zip(donor.history.blocks()) {
+                assert!(Arc::ptr_eq(a, b));
+            }
+            let stride = fork.row * 2;
+            fork.truncate(2 * PAGE_TOKENS - 1);
+            assert_eq!(fork.history.pairs(stride, fork.tokens).count(), 2 * PAGE_TOKENS - 1);
+            fork.append(&[0.], &[0.]).unwrap();
+            assert!(Arc::ptr_eq(&fork.history.blocks()[0], &donor.history.blocks()[0]));
+            assert!(!Arc::ptr_eq(&fork.history.blocks()[1], &donor.history.blocks()[1]));
+            assert!(fork.history.pairs(stride, fork.tokens).last().unwrap().iter().all(|b| *b == 0));
+            assert!(donor.history.pairs(stride, donor.tokens).nth(2 * PAGE_TOKENS - 1)
+                .unwrap().iter().any(|b| *b != 0));
+            // A shared, logically shortened page can become exclusive before append.
+            donor.truncate(PAGE_TOKENS - 1);
+            fork.truncate(0);
+            donor.append(&[0.], &[0.]).unwrap();
+            assert_eq!(donor.history.blocks()[0].len(), stride * PAGE_TOKENS);
+            assert!(donor.history.pairs(stride, donor.tokens).last().unwrap().iter().all(|b| *b == 0));
         }
     }
 
@@ -447,7 +519,7 @@ mod tests {
             assert!(cache.append(&[1.], &[f32::MAX]).is_err());
             assert_eq!(cache.tokens, i);
             assert_eq!(cache.history.blocks().len(), i.div_ceil(PAGE_TOKENS));
-            assert_eq!(cache.history.pairs(stride).count(), i);
+            assert_eq!(cache.history.pairs(stride, usize::MAX).count(), i);
             cache.append(&[2.], &[3.]).unwrap();
         }
     }

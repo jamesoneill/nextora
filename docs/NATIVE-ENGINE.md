@@ -62,7 +62,7 @@ independent and scheduled serving.
 
 - `--prefill-chunk-tokens N`: 1–4096, default **32**. Larger chunks reduce the frequency of request-disconnect checks; they may change throughput and time to first token, so benchmark rather than assuming larger is faster.
 - `--max-queued-prompt-tokens N`: aggregate prompt-token budget for **waiting** requests (not active slots). Default **0** derives `context × parallel × 4`; queued requests exceeding the budget receive HTTP 429. This complements the existing request-count limit and adjusts on idle configuration changes.
-- `cache_salt` in `/v1/chat/completions`: optional, nonempty string of at most 256 bytes. Reuse of an idle, executed prompt prefix requires an exact match between cache namespaces. Requests without a salt can reuse only other unsalted prefixes. This is an isolation aid, not authentication.
+- `cache_salt` in `/v1/chat/completions`: optional, nonempty string of at most 256 bytes. Reuse of an idle, executed prompt prefix requires an exact match between cache namespaces. With contiguous history, unsalted requests can reuse only other unsalted prefixes. Paged CPU history requires an explicit nonblank salt to reuse any prefix. This is an isolation aid, not authentication.
 
 Example startup with a larger prefill chunk and an explicit waiting budget:
 

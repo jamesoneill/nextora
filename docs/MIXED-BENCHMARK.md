@@ -12,6 +12,9 @@ On Windows, use `target/release/nextora.exe`. The smoke check starts a temporary
 authenticated CPU server with two slots, a tiny untrained Qwen3 MoE, continuous
 batching and `paged-f32`. It checks the reported cache mode, batching flag and
 token timings, and rejects a failed group that needed single-row retries.
+After timing, the fixture checks a mid-prompt edit with a matching salt.
+It compares the result to fresh and unsalted requests and records
+`verified_shared_page_tokens`. Only the edit should share full pages.
 Pass `--clients 4` for four simultaneous requests and eight cold replays.
 Add `--baseline` to use the original CPU path, including on
 older builds without token timing. These checks establish protocol behaviour.
