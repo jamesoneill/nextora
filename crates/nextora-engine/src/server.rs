@@ -1,10 +1,14 @@
 //! Independent local HTTP API, reusable sequence pool and bounded FIFO admission.
 mod compaction;
+mod anthropic;
 mod control;
+mod embeddings;
 mod decision;
 mod hub;
 mod insight;
 mod progress;
+mod recurrent;
+mod lookup;
 mod router;
 mod tuning;
 use crate::runtime::LoadStep;
@@ -41,6 +45,18 @@ pub struct ServeArgs {
     pub router_config: Option<PathBuf>,
     #[command(flatten)]
     pub backend: BackendArgs,
+    /// Experimental Qwen3 CPU cache. Non-F32 formats are opt-in and lossy.
+    #[arg(long, value_enum, default_value = "f32")]
+    host_kv: crate::host_kv::Format,
+    /// Total Qwen3.5 recurrent checkpoint allowance across all slots, in MiB.
+    #[arg(long, default_value_t = 0)]
+    recurrent_cache_mib: usize,
+    /// Try bounded, verified prompt repeats on idle greedy Qwen3 requests.
+    #[arg(long, default_value_t = false)]
+    prompt_lookup: bool,
+    /// Offer single-string last-token Qwen3 embeddings at /v1/embeddings.
+    #[arg(long, default_value_t = false)]
+    hidden_embeddings: bool,
     #[arg(long, default_value_t = 8192)]
     pub ctx: usize,
     #[arg(long, default_value_t = 2048)]
@@ -218,8 +234,11 @@ struct ServedModel {
     model: RuntimeModel,
     default_max_tokens: usize,
     template: ChatTemplate,
+    // Prevent replacement allocation until pressure disposal releases its buffers.
+    sequence_creation: Mutex<()>,
     idle: Mutex<Vec<CachedSequence>>,
     max_sequences: usize,
+    pressure_evictions: AtomicU64,
 }
 impl ServedModel {
     fn load(
@@ -228,7 +247,9 @@ impl ServedModel {
         args: &ServeArgs,
         progress: impl Fn(LoadStep),
     ) -> Result<Arc<Self>> {
-        let model = RuntimeModel::load_with_progress(path, args.ctx, &args.backend, &progress)?;
+        let bytes = args.recurrent_cache_mib.checked_mul(1024 * 1024)
+            .context("recurrent checkpoint budget overflow")?;
+        let model = RuntimeModel::load_cached(path, args.ctx, &args.backend, args.host_kv, bytes, args.prompt_lookup, &progress)?;
         progress(LoadStep::Stage("template", "Preparing the chat template"));
         Self::from_runtime(id, model, args.max_tokens, args.parallel)
     }
@@ -244,7 +265,9 @@ impl ServedModel {
             model,
             default_max_tokens,
             template,
+            sequence_creation: Mutex::new(()),
             idle: Mutex::new(vec![]),
+            pressure_evictions: AtomicU64::new(0),
             max_sequences,
         }))
     }
@@ -252,27 +275,45 @@ impl ServedModel {
         ensure!(!self.model.is_decision_model(),
             "decision classifiers cannot lease a causal generation cache");
         let mut idle = self.idle.lock().unwrap();
-        let best = idle
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| reusable_prefix(&s.history, s.cache_salt.as_deref(), prompt, cache_salt))
-            .max_by_key(|(_, s)| s.history.len())
-            .map(|(i, _)| i);
-        let cached = best.map(|i| idle.swap_remove(i));
-        let cached = match cached {
-            Some(s) => s,
+        let best = idle.iter().enumerate()
+            .map(|(i, s)| (i, s.reuse_length(prompt, cache_salt)))
+            .filter(|(_, position)| *position > 0)
+            .max_by_key(|(_, position)| *position);
+        let mut restored = 0;
+        let cached = match best {
+            Some((i, position)) => {
+                // Keep idle states ordered by their most recent return to the pool.
+                let mut s = idle.remove(i);
+                if position < s.history.len() {
+                    s.snapshots.restore(&mut s.state, position)?;
+                    s.history.truncate(position);
+                    // No logits are stored in a recurrent checkpoint. At least
+                    // one token is always replayed before sampling.
+                    s.output = Step::default();
+                    restored = position;
+                }
+                s
+            },
             None => match idle.pop() {
                 Some(mut s) => {
                     s.state.reset()?;
                     s.history.clear();
+                    s.snapshots.clear();
                     s.output = Step::default();
                     s
                 }
-                None => CachedSequence {
-                    state: self.model.new_sequence()?,
-                    history: vec![],
-                    output: Step::default(),
-                    cache_salt: None,
+                None => {
+                    // The idle lock precedes the creation lock in both paths.
+                    // A removed pressure victim must finish freeing its buffers
+                    // before allocating a replacement against the same budget.
+                    let _creation = self.sequence_creation.lock().unwrap();
+                    CachedSequence {
+                        state: self.model.new_sequence()?,
+                        snapshots: recurrent::Snapshots::default(),
+                        history: vec![],
+                        output: Step::default(),
+                        cache_salt: None,
+                    }
                 },
             },
         };
@@ -280,12 +321,46 @@ impl ServedModel {
             owner: self.clone(),
             state: Some(cached.state),
             history: cached.history,
+            snapshots: cached.snapshots,
+            restored,
             output: cached.output,
             cache_salt: cache_salt.map(str::to_owned),
             cacheable: true,
         })
     }
+
+    fn trim_idle_sequence(&self) -> bool {
+        // Use the same idle-then-creation lock order as lease(), with no waiting.
+        // Reused sequences need only the idle lock and can proceed during disposal.
+        let Ok(mut idle) = self.idle.try_lock() else { return false };
+        let Some(index) = idle_victim(idle.iter().map(|s| s.history.len())) else { return false };
+        let Ok(_creation) = self.sequence_creation.try_lock() else { return false };
+        let sequence = idle.remove(index);
+        drop(idle);
+        drop(sequence);
+        self.pressure_evictions.fetch_add(1, Ordering::Relaxed);
+        true
+    }
 }
+// Reclaim idle state only if dropping every unpinned expert would still
+// leave the host below its OS margin for consecutive one-second samples.
+// Future reservations alone do not justify discarding a reusable sequence.
+fn trim_due(samples: &mut u8, available: u64, reclaimable: u64, margin: u64) -> bool {
+    if available.saturating_add(reclaimable) >= margin {
+        *samples = 0;
+        return false;
+    }
+    *samples = samples.saturating_add(1);
+    if *samples < 3 { return false; }
+    *samples = 0;
+    true
+}
+
+fn idle_victim(lengths: impl Iterator<Item = usize>) -> Option<usize> {
+    // Prefer a reset state, then the oldest completed sequence.
+    lengths.enumerate().min_by_key(|(index, len)| (*len != 0, *index)).map(|(index, _)| index)
+}
+
 /// Reuse only complete executed histories inside the same cache namespace.
 fn reusable_prefix(
     history: &[u32],
@@ -295,13 +370,28 @@ fn reusable_prefix(
 ) -> bool {
     !history.is_empty() && history_salt == requested_salt && prompt.starts_with(history)
 }
+impl CachedSequence {
+    fn reuse_length(&self, prompt: &[u32], salt: Option<&str>) -> usize {
+        if reusable_prefix(&self.history, self.cache_salt.as_deref(), prompt, salt) {
+            self.history.len()
+        } else if self.cache_salt.as_deref() == salt {
+            self.snapshots.best(&self.history, prompt)
+        } else {
+            0
+        }
+    }
+}
+
 struct CachedSequence {
+    snapshots: recurrent::Snapshots,
     state: RuntimeSequence,
     history: Vec<u32>,
     output: Step,
     cache_salt: Option<String>,
 }
 struct SequenceLease {
+    snapshots: recurrent::Snapshots,
+    restored: usize,
     owner: Arc<ServedModel>,
     state: Option<RuntimeSequence>,
     history: Vec<u32>,
@@ -321,6 +411,7 @@ impl Drop for SequenceLease {
                     return;
                 }
                 idle.push(CachedSequence {
+                    snapshots: if valid { std::mem::take(&mut self.snapshots) } else { Default::default() },
                     state,
                     history: if valid {
                         std::mem::take(&mut self.history)
@@ -381,6 +472,9 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
         args.max_queued_prompt_tokens <= 16_777_216,
         "max_queued_prompt_tokens must be at most 16777216 (0 means automatic)"
     );
+    ensure!(args.router_config.is_none() ||
+        (args.host_kv == crate::host_kv::Format::F32 && args.recurrent_cache_mib == 0 && !args.prompt_lookup),
+        "managed routing does not support host compression, prompt lookup or recurrent checkpoint reservations");
     let mut progress = LoadProgress::default();
     progress.begin();
     let (profile, mut catalogue, loaded, startup_error, desired_model) = control::startup(&mut args)?;
@@ -461,6 +555,9 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
     let weak = Arc::downgrade(&state);
     std::thread::spawn(move || {
         let mut healthy_samples = 0u8;
+        let trim_enabled = std::env::var_os("NEXTORA_TRIM_IDLE_SESSIONS").is_some_and(|v| v == "1");
+        let mut pressure_samples = 0u8;
+        let mut observed = std::sync::Weak::<ServedModel>::new();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let Some(server) = weak.upgrade() else { break };
@@ -476,9 +573,14 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
                 healthy_samples = 0;
                 continue;
             };
+            if !observed.ptr_eq(&Arc::downgrade(model)) {
+                pressure_samples = 0;
+                healthy_samples = 0;
+                observed = Arc::downgrade(model);
+            }
             let source = &model.model.source;
-            let Ok(stats) = source.expert_cache_stats() else { continue };
-            let Ok(available) = crate::memory::available_memory() else { continue };
+            let Ok(stats) = source.expert_cache_stats() else { pressure_samples = 0; continue };
+            let Ok(available) = crate::memory::available_memory() else { pressure_samples = 0; continue };
             let report = model.model.report();
             let initial_ceiling = report["host_memory_plan"]
                 ["expert_cache_capacity_bytes"].as_u64().unwrap_or(0);
@@ -508,6 +610,11 @@ pub fn serve(mut args: ServeArgs, threads: Option<usize>) -> Result<()> {
             };
             if let Err(error) = apply_expert_cache_target(source, &stats, target) {
                 eprintln!("Forge expert-cache controller: {error:#}");
+            }
+            if trim_enabled && trim_due(&mut pressure_samples, available,
+                stats.resident_bytes.saturating_sub(stats.pinned_bytes) as u64, margin)
+            {
+                model.trim_idle_sequence();
             }
             // No warmup is scheduled on growth; demand fetches fill the cache.
         }
@@ -750,6 +857,8 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
         return Ok(());
     }
     match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/v1/embeddings") if server.args.hidden_embeddings =>
+            embeddings::handle(server, stream, &request.body),
         ("POST", "/api/router/decide") => decision::preview(server, stream, &request),
         ("GET", "/health") => {
             let ready = server.router.is_some() || server.loaded.read().unwrap().is_some();
@@ -784,13 +893,14 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                     "runtime": m.as_ref().map(|m| m.model.report()),
                     "admission": admission,
                     "idle_sequences": m.as_ref().map(|m| m.idle.lock().unwrap().len()).unwrap_or(0),
+                    "idle_pressure_evictions": m.as_ref().map(|m| m.pressure_evictions.load(Ordering::Relaxed)).unwrap_or(0),
                     "prefill_chunk_tokens": server.args.prefill_chunk_tokens,
                     "connections": server.connections.load(Ordering::Relaxed),
                     "router": server.router.as_ref().map(|r| r.snapshot()),
                 }),
             )
         }
-        ("POST", "/v1/chat/completions") | ("POST", "/api/context") => {
+        ("POST", "/v1/chat/completions") | ("POST", "/api/context") | ("POST", "/v1/messages") => {
             if !request
                 .content_type
                 .split(';')
@@ -807,6 +917,12 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
                 Ok(v) => v,
                 Err(e) => return json_response(stream, 400, &error_value(&e.to_string())),
             };
+            let raw = if request.path == "/v1/messages" {
+                match anthropic::to_chat(&raw) {
+                    Ok(converted) => converted,
+                    Err(error) => return json_response(stream, 400, &error_value(&error.to_string())),
+                }
+            } else { raw };
             let deadline = Instant::now() + server.admission.state.lock().unwrap().timeout;
             // Validate the strict protocol before an invalid request can cause a
             // cold load. Model-specific defaults/limits are checked again below.
@@ -967,7 +1083,7 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
             };
             let pool = Arc::clone(&server.pool.read().unwrap());
             pool.install(|| generate(server, stream, &loaded, lease, &parsed, &prompt,
-                routed.as_ref().map(|r| &r.route)))
+                routed.as_ref().map(|r| &r.route), request.path == "/v1/messages"))
         }
         _ => json_response(stream, 404, &error_value("unknown native API route")),
     }
@@ -976,6 +1092,28 @@ fn handle(server: &Arc<Server>, stream: &mut TcpStream) -> Result<()> {
 fn router_error(stream: &mut TcpStream, error: router::RouterError) -> Result<()> {
     if error.status == 499 { Ok(()) }
     else { json_response(stream, error.status, &error_value(&error.message)) }
+}
+
+/// Parse only exact unload paths. Unknown or repeated parameters must not
+/// silently turn a requested wait into an immediate administrative operation.
+fn unload_wait(path: &str) -> Option<std::result::Result<Duration, &'static str>> {
+    const MAX_MS: u64 = 30_000;
+    let (route, query) = path.split_once('?').map_or((path, None), |(p, q)| (p, Some(q)));
+    if !matches!(route, "/api/router/unload" | "/api/models/unload" | "/models/unload") {
+        return None;
+    }
+    let millis = match query {
+        None | Some("wait=0") => 0,
+        Some("wait=1") => MAX_MS,
+        Some(other) => match other.strip_prefix("wait_ms=")
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            Some(ms) if ms <= MAX_MS => ms,
+            _ => return Some(Err("use wait=0, wait=1 or wait_ms=0..30000")),
+        },
+    };
+    Some(Ok(Duration::from_millis(millis)))
 }
 
 /// Router configuration is immutable for a service lifetime. Administrative
@@ -992,9 +1130,15 @@ fn handle_router_control(server: &Arc<Server>, stream: &mut TcpStream, request: 
         json_response(stream, 409, &error_value("router configuration is fixed for this service; edit the router file and restart to change models or runtime settings"))?;
         return Ok(true);
     }
-    if !matches!(path, "/api/router/preload" | "/api/router/unload" | "/api/models/load" | "/api/models/unload") {
-        return Ok(false);
-    }
+    let wait = match unload_wait(path) {
+        Some(Ok(wait)) => Some(wait),
+        Some(Err(message)) => {
+            json_response(stream, 400, &error_value(message))?;
+            return Ok(true);
+        }
+        None if matches!(path, "/api/router/preload" | "/api/models/load") => None,
+        None => return Ok(false),
+    };
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct ModelOperation { model: String }
@@ -1005,11 +1149,11 @@ fn handle_router_control(server: &Arc<Server>, stream: &mut TcpStream, request: 
             return Ok(true);
         }
     };
-    let result = if matches!(path, "/api/router/unload" | "/api/models/unload") {
-        router.unload(&operation.model)
+    let timeout = server.admission.state.lock().unwrap().timeout;
+    let result = if let Some(wait) = wait {
+        router.unload(&operation.model, stream, wait.min(timeout))
     } else {
-        let deadline = Instant::now() + server.admission.state.lock().unwrap().timeout;
-        router.preload(&operation.model, stream, deadline)
+        router.preload(&operation.model, stream, Instant::now() + timeout)
     };
     match result {
         Ok(value) => json_response(stream, 200, &value)?,
@@ -1035,6 +1179,7 @@ fn generate(
     request: &ChatRequest,
     prompt: &[u32],
     routing: Option<&Value>,
+    anthropic: bool,
 ) -> Result<()> {
     let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let id = format!(
@@ -1056,6 +1201,10 @@ fn generate(
             return json_response(stream, 503, &error_value(&format!("prefill failed: {e}")));
         }
         lease.history.extend_from_slice(chunk);
+        let plan = loaded.model.host_memory_plan();
+        if plan.recurrent_cache_bytes > 0 {
+            lease.snapshots.record(state, prompt.len(), plan.recurrent_cache_bytes / plan.state_slots);
+        }
     }
     let prefill = start.elapsed();
     insight_trace.prefill_finished(prefill);
@@ -1064,22 +1213,28 @@ fn generate(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
         )?;
-        let mut first = chunk(
+        if anthropic {
+            anthropic::start(stream, &id, &loaded.id, prompt.len())?;
+        } else {
+            let mut first = chunk(
                 &id,
                 created,
                 &loaded.id,
                 json!({"role":"assistant","content":""}),
                 None,
             );
-        if let Some(route) = routing { first["routing"] = route.clone(); }
-        sse(stream, &first)?;
+            if let Some(route) = routing { first["routing"] = route.clone(); }
+            sse(stream, &first)?;
+        }
     }
     // A greedy chat never consults prompt frequencies. Avoid rebuilding a
     // histogram of a potentially very large cached coding prompt.
     let mut sampler = (!request.is_plain_greedy()).then(|| Sampler::new(request.seed, prompt));
+    let mut lookup = lookup::Verifier::new(&loaded.model, server.args.prompt_lookup && sampler.is_none());
     let mut tokens = Vec::with_capacity(request.max_tokens);
     let mut text = String::new();
     let mut finish = "length";
+    let mut matched_stop = None;
     let mut emitted = 0usize;
     let start = Instant::now();
     let mut decode_token = loaded.model.tokenizer.stream_decoder();
@@ -1129,21 +1284,18 @@ fn generate(
                     end -= 1;
                 }
                 if end > emitted {
-                    sse(
-                        stream,
-                        &chunk(
-                            &id,
-                            created,
-                            &loaded.id,
-                            json!({"content":&text[emitted..end]}),
-                            None,
-                        ),
-                    )?;
+                    let delta = &text[emitted..end];
+                    if anthropic {
+                        anthropic::text_delta(stream, emitted == 0, delta)?;
+                    } else {
+                        sse(stream, &chunk(&id, created, &loaded.id, json!({"content":delta}), None))?;
+                    }
                     emitted = end;
                 }
             }
             if n + 1 < request.max_tokens {
-                if let Err(e) = loaded.model.step_into(state, token, output) {
+                if let Err(e) = lookup.advance(&server.admission, &loaded.model, state, output,
+                    &lease.history, token, request.max_tokens - n - 1) {
                     lease.cacheable = false;
                     return Err(e);
                 }
@@ -1158,13 +1310,29 @@ fn generate(
             "incremental decoder changed an emitted prefix"
         );
         text = completed;
-        if let Some(at) = request.stops.iter().filter_map(|s| text.find(s)).min() {
+        if let Some((at, stop)) = request.stops.iter()
+            .filter_map(|s| text.find(s).map(|at| (at, s.as_str())))
+            .min_by_key(|(at, _)| *at)
+        {
             text.truncate(at);
+            matched_stop = Some(stop);
             finish = "stop";
         }
         Ok(())
     })();
+    // Handle EOS, stop strings and disconnects before publishing this cache.
+    // A failed rewind must also terminate an already-open event stream.
+    let run = run.and_then(|()| {
+        if !lookup.is_empty() && state.position() > lease.history.len() {
+            loaded.model.rewind_speculative(state, lease.history.len())?;
+        }
+        Ok(())
+    });
     if let Err(e) = run {
+        lease.cacheable = false;
+        if request.stream && anthropic {
+            return anthropic::error(stream, "native generation failed");
+        }
         if request.stream {
             sse(stream, &error_value(&format!("generation failed: {e}")))?;
             write!(stream, "data: [DONE]\n\n")?;
@@ -1173,13 +1341,19 @@ fn generate(
         return json_response(stream, 503, &error_value(&e.to_string()));
     }
     let decode_seconds = start.elapsed().as_secs_f64();
-    let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,"decode_seconds":decode_seconds});
+    let timings = json!({"prefill_seconds":prefill.as_secs_f64(),"cached_prompt_tokens":cached_prompt_tokens,
+        "recurrent_restored_tokens":lease.restored,"recurrent_checkpoints":lease.snapshots.len(),
+        "prompt_lookup":lookup.report(),
+        "decode_seconds":decode_seconds});
     if disconnected(stream) {
         return Ok(());
     }
     let message = match parse_output(&text, request, &id) {
         Ok(m) => m,
         Err(e) => {
+            if request.stream && anthropic {
+                return anthropic::error(stream, "invalid generated response");
+            }
             if request.stream {
                 sse(stream, &error_value(&e.to_string()))?;
                 write!(stream, "data: [DONE]\n\n")?;
@@ -1193,7 +1367,7 @@ fn generate(
     }
     insight_trace.complete(tokens.len(), decode_seconds);
     let usage = json!({"prompt_tokens":prompt.len(),"completion_tokens":tokens.len(),"total_tokens":prompt.len()+tokens.len(),"prompt_tokens_details":{"cached_tokens":cached_prompt_tokens}});
-    if request.stream {
+    if request.stream && !anthropic {
         if let Some(reasoning) = message.get("reasoning_content") {
             sse(
                 stream,
@@ -1249,13 +1423,42 @@ fn generate(
     } else {
         let mut response = json!({"id":id,"object":"chat.completion","created":created,"model":loaded.id,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage,"timings":timings});
         if let Some(route) = routing { response["routing"] = route.clone(); }
-        json_response(stream, 200, &response)
+        if anthropic {
+            match anthropic::from_chat(&response, matched_stop) {
+                Ok(message) if request.stream => {
+                    let Some(prefix) = text.get(..emitted) else {
+                        return anthropic::error(stream, "invalid emitted prefix");
+                    };
+                    anthropic::finish(stream, &message, prefix)
+                }
+                Ok(message) => json_response(stream, 200, &message),
+                Err(_) if request.stream => anthropic::error(stream, "response conversion failed"),
+                Err(error) => json_response(stream, 503, &error_value(&format!("Anthropic response conversion: {error}"))),
+            }
+        } else {
+            json_response(stream, 200, &response)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trimming_requires_sustained_pressure_after_reclaimable_experts() {
+        let mut streak = 0;
+        assert!(!trim_due(&mut streak, 20, 79, 100));
+        assert!(!trim_due(&mut streak, 20, 80, 100));
+        assert!(!trim_due(&mut streak, 20, 0, 100));
+        assert!(!trim_due(&mut streak, 20, 0, 100));
+        assert!(trim_due(&mut streak, 20, 0, 100));
+        assert!(!trim_due(&mut streak, 20, 0, 100));
+        assert!(!trim_due(&mut streak, u64::MAX, 10, 100));
+        assert_eq!(idle_victim([].into_iter()), None);
+        assert_eq!(idle_victim([50, 0, 0].into_iter()), Some(1));
+        assert_eq!(idle_victim([50, 20, 5].into_iter()), Some(0));
+    }
+
     #[test]
     fn cache_controller_reclaims_released_leases_at_an_unchanged_target() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1291,6 +1494,25 @@ mod tests {
         assert_eq!(recovered.capacity_bytes, capacity);
         assert_eq!(recovered.resident_bytes, 0);
         assert_eq!(recovered.payload_bytes_read, before.payload_bytes_read);
+    }
+
+    #[test]
+    fn unload_paths_and_bounds_are_exact() {
+        for path in ["/models/unload", "/api/models/unload", "/api/router/unload"] {
+            let parse = |query: &str| unload_wait(&format!("{path}{query}")).unwrap();
+            assert_eq!(parse(""), Ok(Duration::ZERO));
+            assert_eq!(parse("?wait=0"), Ok(Duration::ZERO));
+            assert_eq!(parse("?wait_ms=0"), Ok(Duration::ZERO));
+            assert_eq!(parse("?wait=1"), Ok(Duration::from_secs(30)));
+            assert_eq!(parse("?wait_ms=30000"), Ok(Duration::from_secs(30)));
+            assert_eq!(parse("?wait_ms=10"), Ok(Duration::from_millis(10)));
+            for bad in ["?", "?wait=true", "?wait=0&wait=1", "?wait_ms=+5", "?wait_ms=-1",
+                        "?wait_ms=", "?wait_ms=30001", "?wait_ms=18446744073709551616"] {
+                assert!(parse(bad).is_err(), "{bad}");
+            }
+        }
+        assert!(unload_wait("/api/models/load?wait=1").is_none());
+        assert!(unload_wait("/models/unload/extra?wait=1").is_none());
     }
 
     #[test]
